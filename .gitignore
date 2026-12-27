@@ -1,0 +1,17 @@
+.toolchain/
+local.properties
+signing.properties
+.gradle/
+.kotlin/
+.agents/
+AGENTS.md
+1Skill.md
+build/
+app/build/
+.idea/
+*.iml
+.DS_Store
+*.apk
+*.aab
+*.keystore
+*.jks

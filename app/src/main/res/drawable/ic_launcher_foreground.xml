@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer rounded play frame -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,30h40c4.42,0 8,3.58 8,8v24c0,4.42 -3.58,8 -8,8H63v-6h11c1.1,0 2,-0.9 2,-2V38c0,-1.1 -0.9,-2 -2,-2H34c-1.1,0 -2,0.9 -2,2v24c0,1.1 0.9,2 2,2h11v6H34c-4.42,0 -8,-3.58 -8,-8V38c0,-4.42 3.58,-8 8,-8z" />
+    <!-- Center play triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M48,41l15,9 -15,9z" />
+    <!-- Download arrow below -->
+    <path
+        android:fillColor="#FFCCFBF1"
+        android:pathData="M51,60h6v12h6l-9,9 -9,-9h6z" />
+</vector>
