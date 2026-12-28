@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.snsvideo.app.model.DownloadStatus
+import com.snsvideo.app.ui.components.ImagePreviewDialog
 import com.snsvideo.app.ui.components.UpdateDialog
 import com.snsvideo.app.ui.components.VideoPreviewDialog
 import com.snsvideo.app.ui.components.WebViewCookieLoginDialog
@@ -60,6 +61,9 @@ fun SnsVideoApp(viewModel: MainViewModel) {
     val selectedAssetIds by viewModel.selectedAssetIds.collectAsStateWithLifecycle()
     val editableTitle by viewModel.editableTitle.collectAsStateWithLifecycle()
     val previewRequest by viewModel.previewRequest.collectAsStateWithLifecycle()
+    val imagePreviewRequest by viewModel.imagePreviewRequest.collectAsStateWithLifecycle()
+    val duplicateHistoryItem by viewModel.duplicateHistoryItem.collectAsStateWithLifecycle()
+    val batchParseProgress by viewModel.batchParseProgress.collectAsStateWithLifecycle()
     val cookieLoginPlatform by viewModel.cookieLoginPlatform.collectAsStateWithLifecycle()
     val isBootstrappingGuests by viewModel.isBootstrappingGuests.collectAsStateWithLifecycle()
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
@@ -136,6 +140,8 @@ fun SnsVideoApp(viewModel: MainViewModel) {
                         selectedAssetIds = selectedAssetIds,
                         editableTitle = editableTitle,
                         recentHistory = history,
+                        duplicateHistoryItem = duplicateHistoryItem,
+                        batchParseProgress = batchParseProgress,
                         settings = settings,
                         isBootstrappingGuests = isBootstrappingGuests,
                         viewModel = viewModel,
@@ -162,7 +168,19 @@ fun SnsVideoApp(viewModel: MainViewModel) {
         previewRequest?.let { req ->
             VideoPreviewDialog(
                 request = req,
+                okHttpClient = viewModel.currentDownloadOkHttpClient(),
                 onDismiss = { viewModel.closePreview() }
+            )
+        }
+
+        imagePreviewRequest?.let { req ->
+            ImagePreviewDialog(
+                assets = req.assets,
+                initialIndex = req.initialIndex,
+                selectedAssetIds = selectedAssetIds,
+                onToggleAsset = { viewModel.toggleAssetSelection(it) },
+                onPlayLiveVideo = { asset -> viewModel.openLiveVideoPreview(asset) },
+                onDismiss = { viewModel.closeImagePreview() }
             )
         }
 

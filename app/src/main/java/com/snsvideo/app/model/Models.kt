@@ -83,7 +83,16 @@ data class VideoStream(
     val isAudioOnly: Boolean = false,
     val isGif: Boolean = false,
     val watermarkFree: Boolean = true,
+    val audioUrl: String? = null,
     val headers: Map<String, String> = emptyMap()
+)
+
+@Serializable
+data class MediaPageItem(
+    val index: Int,
+    val title: String,
+    val durationMs: Long = 0L,
+    val pageUrl: String
 )
 
 @Serializable
@@ -129,6 +138,7 @@ data class ParsedMedia(
     val mediaType: MediaType = MediaType.VIDEO,
     val streams: List<VideoStream> = emptyList(),
     val images: List<ImageItem> = emptyList(),
+    val pages: List<MediaPageItem> = emptyList(),
     val parsedAt: Long = System.currentTimeMillis()
 )
 
@@ -207,6 +217,8 @@ data class DownloadTask(
     val coverHeaders: Map<String, String> = emptyMap(),
     val sourceUrl: String,
     val targetUrl: String,
+    val audioTargetUrl: String? = null,
+    val extractAudioOnly: Boolean = false,
     val headers: Map<String, String> = emptyMap(),
     val mimeType: String = "video/mp4",
     val isGallery: Boolean = false,
@@ -291,6 +303,9 @@ data class AppSettings(
     val saveLivePhotoAsMotionPhoto: Boolean = true,
     val alsoSaveLivePhotoVideo: Boolean = false,
     val saveXAnimatedGifAsGif: Boolean = true,
+    val gifWechatOptimize: Boolean = true,
+    val organizeByPlatformFolder: Boolean = false,
+    val filenameTemplate: String = "{title}",
     val customFallbackApiUrl: String = "",
     val autoCheckUpdate: Boolean = true,
     val ignoredUpdateVersion: String = "",
@@ -322,6 +337,25 @@ fun sanitizeFileName(raw: String, maxLength: Int = 80): String {
         .trim(' ', '.', '_')
     val fallback = if (cleaned.isBlank()) "sns_video_${System.currentTimeMillis()}" else cleaned
     return if (fallback.length > maxLength) fallback.substring(0, maxLength).trim(' ', '.', '_') else fallback
+}
+
+fun formatDownloadFilename(
+    template: String,
+    title: String,
+    author: String,
+    platform: Platform,
+    id: String,
+    dateStr: String = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US).format(java.util.Date()),
+    maxLength: Int = 80
+): String {
+    val effectiveTemplate = template.trim().ifBlank { "{title}" }
+    val raw = effectiveTemplate
+        .replace("{title}", title.ifBlank { id })
+        .replace("{author}", author.ifBlank { platform.shortLabel })
+        .replace("{platform}", platform.shortLabel)
+        .replace("{date}", dateStr)
+        .replace("{id}", id)
+    return sanitizeFileName(raw, maxLength)
 }
 
 fun formatFileSize(bytes: Long): String {

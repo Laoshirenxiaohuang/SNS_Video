@@ -20,7 +20,7 @@ data class GifFrame(
  */
 object GifEncoder {
 
-    fun encode(frames: List<GifFrame>, output: OutputStream) {
+    fun encode(frames: List<GifFrame>, output: OutputStream, dither: Boolean = false) {
         require(frames.isNotEmpty()) { "At least one frame is required to encode GIF" }
         val width = frames.first().width
         val height = frames.first().height
@@ -49,7 +49,7 @@ object GifEncoder {
         // 4. Write each frame
         for (frame in frames) {
             val palette = buildMedianCutPalette(frame.argbPixels)
-            val indexed = mapPixelsToPalette(frame.argbPixels, palette)
+            val indexed = mapPixelsToPalette(frame.argbPixels, palette, frame.width, frame.height, dither)
             val delayCs = (frame.delayMs / 10).coerceIn(2, 65535)
 
             // Graphic Control Extension
@@ -218,18 +218,20 @@ object GifEncoder {
         return palette
     }
 
-    private fun mapPixelsToPalette(argbPixels: IntArray, palette: ByteArray): ByteArray {
+    private fun mapPixelsToPalette(
+        argbPixels: IntArray,
+        palette: ByteArray,
+        width: Int,
+        height: Int,
+        dither: Boolean
+    ): ByteArray {
         val cache = IntArray(32768) { -1 } // 5-bit per channel lookup cache
         val out = ByteArray(argbPixels.size)
         val palR = IntArray(256) { palette[it * 3].toInt() and 0xFF }
         val palG = IntArray(256) { palette[it * 3 + 1].toInt() and 0xFF }
         val palB = IntArray(256) { palette[it * 3 + 2].toInt() and 0xFF }
 
-        for (i in argbPixels.indices) {
-            val c = argbPixels[i]
-            val r = (c ushr 16) and 0xFF
-            val g = (c ushr 8) and 0xFF
-            val b = c and 0xFF
+        fun nearestColorIndex(r: Int, g: Int, b: Int): Int {
             val key = ((r ushr 3) shl 10) or ((g ushr 3) shl 5) or (b ushr 3)
             var idx = cache[key]
             if (idx < 0) {
@@ -249,7 +251,66 @@ object GifEncoder {
                 idx = bestIdx
                 cache[key] = idx
             }
-            out[i] = idx.toByte()
+            return idx
+        }
+
+        if (!dither) {
+            for (i in argbPixels.indices) {
+                val c = argbPixels[i]
+                out[i] = nearestColorIndex(
+                    (c ushr 16) and 0xFF,
+                    (c ushr 8) and 0xFF,
+                    c and 0xFF
+                ).toByte()
+            }
+            return out
+        }
+
+        // Lightweight Floyd-Steinberg error diffusion to eliminate banding in gradients
+        val workR = IntArray(argbPixels.size) { (argbPixels[it] ushr 16) and 0xFF }
+        val workG = IntArray(argbPixels.size) { (argbPixels[it] ushr 8) and 0xFF }
+        val workB = IntArray(argbPixels.size) { argbPixels[it] and 0xFF }
+
+        for (y in 0 until height) {
+            val rowOff = y * width
+            for (x in 0 until width) {
+                val i = rowOff + x
+                val r = workR[i].coerceIn(0, 255)
+                val g = workG[i].coerceIn(0, 255)
+                val b = workB[i].coerceIn(0, 255)
+                val idx = nearestColorIndex(r, g, b)
+                out[i] = idx.toByte()
+
+                val er = r - palR[idx]
+                val eg = g - palG[idx]
+                val eb = b - palB[idx]
+                if (x + 1 < width) {
+                    val j = i + 1
+                    workR[j] += (er * 7) / 16
+                    workG[j] += (eg * 7) / 16
+                    workB[j] += (eb * 7) / 16
+                }
+                if (y + 1 < height) {
+                    if (x > 0) {
+                        val j = i + width - 1
+                        workR[j] += (er * 3) / 16
+                        workG[j] += (eg * 3) / 16
+                        workB[j] += (eb * 3) / 16
+                    }
+                    run {
+                        val j = i + width
+                        workR[j] += (er * 5) / 16
+                        workG[j] += (eg * 5) / 16
+                        workB[j] += (eb * 5) / 16
+                    }
+                    if (x + 1 < width) {
+                        val j = i + width + 1
+                        workR[j] += er / 16
+                        workG[j] += eg / 16
+                        workB[j] += eb / 16
+                    }
+                }
+            }
         }
         return out
     }
@@ -349,6 +410,13 @@ object GifEncoder {
 
 object VideoToGifConverter {
 
+    private val wechatPresets = listOf(
+        420 to 12,
+        320 to 10,
+        240 to 8,
+        200 to 6
+    )
+
     fun convertMp4ToGif(
         mp4File: File,
         outputStream: OutputStream,
@@ -356,7 +424,53 @@ object VideoToGifConverter {
         fps: Int = 12,
         maxDurationMs: Long = 15_000L,
         maxFrames: Int = 140,
+        maxFileSizeBytes: Long = 0L,
+        dither: Boolean = true,
         onProgress: (Float) -> Unit = {}
+    ) {
+        if (maxFileSizeBytes <= 0L) {
+            encodePreset(mp4File, outputStream, maxSidePx, fps, maxDurationMs, maxFrames, dither, onProgress)
+            return
+        }
+
+        val presets = wechatPresets.filter { it.first <= maxSidePx }.ifEmpty { listOf(maxSidePx to fps) }
+        var lastBytes = ByteArray(0)
+        presets.forEachIndexed { idx, (side, targetFps) ->
+            val buf = ByteArrayOutputStream()
+            encodePreset(
+                mp4File = mp4File,
+                outputStream = buf,
+                maxSidePx = side,
+                fps = targetFps,
+                maxDurationMs = maxDurationMs,
+                maxFrames = maxFrames,
+                dither = dither,
+                onProgress = { pct ->
+                    onProgress(((idx.toFloat() + pct) / presets.size.toFloat()).coerceIn(0f, 0.99f))
+                }
+            )
+            lastBytes = buf.toByteArray()
+            if (lastBytes.size.toLong() <= maxFileSizeBytes) {
+                outputStream.write(lastBytes)
+                outputStream.flush()
+                onProgress(1f)
+                return
+            }
+        }
+        outputStream.write(lastBytes)
+        outputStream.flush()
+        onProgress(1f)
+    }
+
+    private fun encodePreset(
+        mp4File: File,
+        outputStream: OutputStream,
+        maxSidePx: Int,
+        fps: Int,
+        maxDurationMs: Long,
+        maxFrames: Int,
+        dither: Boolean,
+        onProgress: (Float) -> Unit
     ) {
         val retriever = MediaMetadataRetriever()
         try {
@@ -412,7 +526,7 @@ object VideoToGifConverter {
             if (frames.isEmpty()) {
                 throw IllegalStateException("无法从视频中提取有效帧以生成 GIF")
             }
-            GifEncoder.encode(frames, outputStream)
+            GifEncoder.encode(frames, outputStream, dither = dither)
             onProgress(1f)
         } finally {
             runCatching { retriever.release() }

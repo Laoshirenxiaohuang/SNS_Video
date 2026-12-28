@@ -12,6 +12,8 @@ import com.snsvideo.app.model.AccentPalette
 import com.snsvideo.app.model.AppSettings
 import com.snsvideo.app.model.DownloadTask
 import com.snsvideo.app.model.HistoryItem
+import com.snsvideo.app.model.MediaAsset
+import com.snsvideo.app.model.MediaPageItem
 import com.snsvideo.app.model.ParseException
 import com.snsvideo.app.model.ParseStep
 import com.snsvideo.app.model.ParsedMedia
@@ -23,6 +25,8 @@ import com.snsvideo.app.model.toSelectableAssets
 import com.snsvideo.app.network.CookieStatus
 import com.snsvideo.app.network.CookieUtils
 import com.snsvideo.app.network.GuestSessionManager
+import com.snsvideo.app.network.NetworkClientProvider
+import okhttp3.OkHttpClient
 import com.snsvideo.app.parser.PlatformDetector
 import com.snsvideo.app.parser.UrlExtractor
 import com.snsvideo.app.parser.VideoParseEngine
@@ -63,13 +67,19 @@ data class PreviewRequest(
     val stream: VideoStream
 )
 
+data class ImagePreviewRequest(
+    val assets: List<MediaAsset>,
+    val initialIndex: Int
+)
+
 class MainViewModel(
     private val parseEngine: VideoParseEngine,
     private val guestSessionManager: GuestSessionManager,
     private val settingsRepository: SettingsRepository,
     private val historyRepository: HistoryRepository,
     private val videoDownloader: VideoDownloader,
-    private val appUpdater: AppUpdater
+    private val appUpdater: AppUpdater,
+    private val networkProvider: NetworkClientProvider = NetworkClientProvider()
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settingsFlow
@@ -106,6 +116,17 @@ class MainViewModel(
 
     private val _previewRequest = MutableStateFlow<PreviewRequest?>(null)
     val previewRequest: StateFlow<PreviewRequest?> = _previewRequest.asStateFlow()
+
+    private val _imagePreviewRequest = MutableStateFlow<ImagePreviewRequest?>(null)
+    val imagePreviewRequest: StateFlow<ImagePreviewRequest?> = _imagePreviewRequest.asStateFlow()
+
+    private val _duplicateHistoryItem = MutableStateFlow<HistoryItem?>(null)
+    val duplicateHistoryItem: StateFlow<HistoryItem?> = _duplicateHistoryItem.asStateFlow()
+
+    private val _batchParseProgress = MutableStateFlow<String?>(null)
+    val batchParseProgress: StateFlow<String?> = _batchParseProgress.asStateFlow()
+
+    fun currentDownloadOkHttpClient(): OkHttpClient = networkProvider.downloadClient(settings.value)
 
     private val _cookieLoginPlatform = MutableStateFlow<Platform?>(null)
     val cookieLoginPlatform: StateFlow<Platform?> = _cookieLoginPlatform.asStateFlow()
@@ -204,6 +225,10 @@ class MainViewModel(
                 _selectedStreamId.value = media.streams.firstOrNull { !it.isAudioOnly }?.id
                     ?: media.streams.firstOrNull()?.id
                 _selectedAssetIds.value = media.toSelectableAssets().map { it.id }.toSet()
+                _duplicateHistoryItem.value = history.value.firstOrNull {
+                    it.downloaded && !it.savedUri.isNullOrBlank() &&
+                        (it.sourceUrl == media.sourceUrl || it.id.startsWith(media.id))
+                }
 
                 historyRepository.upsert(
                     HistoryItem(
@@ -325,6 +350,104 @@ class MainViewModel(
         _previewRequest.value = null
     }
 
+    fun openImagePreview(assets: List<MediaAsset>, initialIndex: Int) {
+        if (assets.isEmpty()) return
+        _imagePreviewRequest.value = ImagePreviewRequest(assets, initialIndex.coerceIn(0, assets.lastIndex))
+    }
+
+    fun closeImagePreview() {
+        _imagePreviewRequest.value = null
+    }
+
+    fun openLiveVideoPreview(asset: MediaAsset) {
+        val liveUrl = asset.imageItem?.liveVideoUrl?.takeIf { it.isNotBlank() } ?: return
+        val headers = asset.imageItem.liveVideoHeaders.ifEmpty { asset.imageItem.headers }
+        _imagePreviewRequest.value = null
+        _previewRequest.value = PreviewRequest(
+            title = asset.label,
+            stream = VideoStream(
+                id = "live_preview_${asset.id}",
+                label = "实况动态预览",
+                url = liveUrl,
+                quality = "Live",
+                headers = headers
+            )
+        )
+    }
+
+    fun extractAudioFromSelectedStream(media: ParsedMedia) {
+        val stream = media.streams.firstOrNull { it.id == _selectedStreamId.value && !it.isAudioOnly }
+            ?: media.streams.firstOrNull { !it.isAudioOnly }
+            ?: return
+        videoDownloader.enqueueAudioExtract(media, stream, _editableTitle.value, settings.value)
+        emitSnackbar("已加入队列：将无损提取纯音频 (.m4a)")
+    }
+
+    fun startBatchParseAndDownload(rawText: String = _inputText.value) {
+        val urls = UrlExtractor.extractAllUrls(rawText).distinct()
+        if (urls.size < 2) {
+            startParse(rawText)
+            return
+        }
+        if (_batchParseProgress.value != null) return
+        viewModelScope.launch {
+            var successCount = 0
+            var failCount = 0
+            try {
+                urls.forEachIndexed { idx, url ->
+                    _batchParseProgress.value = "批量解析中 (${idx + 1}/${urls.size})…"
+                    runCatching {
+                        val media = parseEngine.parseFromInput(url, settings.value)
+                        val assets = media.toSelectableAssets()
+                        if (assets.size > 1 || (assets.size == 1 && assets[0].kind == com.snsvideo.app.model.AssetKind.LIVE_PHOTO)) {
+                            videoDownloader.enqueueBatchAssets(media, assets, media.title, settings.value)
+                        } else {
+                            val stream = media.streams.firstOrNull { !it.isAudioOnly } ?: media.streams.firstOrNull()
+                            if (stream != null) {
+                                videoDownloader.enqueueStream(media, stream, media.title, settings.value)
+                            }
+                        }
+                        successCount++
+                    }.onFailure {
+                        failCount++
+                    }
+                }
+                emitSnackbar("批量入队完成：成功 $successCount 条" + if (failCount > 0) "，失败 $failCount 条" else "")
+            } finally {
+                _batchParseProgress.value = null
+            }
+        }
+    }
+
+    fun selectBiliPage(page: MediaPageItem) {
+        startParse(page.pageUrl)
+    }
+
+    fun downloadAllBiliPages(media: ParsedMedia) {
+        if (media.pages.size <= 1 || _batchParseProgress.value != null) return
+        viewModelScope.launch {
+            var ok = 0
+            var fail = 0
+            try {
+                media.pages.forEachIndexed { idx, page ->
+                    _batchParseProgress.value = "正在入队分 P (${idx + 1}/${media.pages.size})：${page.title}"
+                    runCatching {
+                        val pageMedia = parseEngine.parseFromInput(page.pageUrl, settings.value)
+                        val stream = pageMedia.streams.firstOrNull { !it.isAudioOnly } ?: pageMedia.streams.firstOrNull()
+                            ?: error("无可用流")
+                        videoDownloader.enqueueStream(pageMedia, stream, pageMedia.title, settings.value)
+                        ok++
+                    }.onFailure {
+                        fail++
+                    }
+                }
+                emitSnackbar("B站多 P 入队完成：成功 $ok 集" + if (fail > 0) "，失败 $fail 集" else "")
+            } finally {
+                _batchParseProgress.value = null
+            }
+        }
+    }
+
     fun cancelDownload(taskId: String) = videoDownloader.cancel(taskId)
     fun retryDownload(taskId: String) = videoDownloader.retry(taskId, settings.value)
     fun removeDownloadTask(taskId: String) = videoDownloader.removeTask(taskId)
@@ -386,6 +509,16 @@ class MainViewModel(
     }
     fun setSaveXAnimatedGifAsGif(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.updateSaveXAnimatedGifAsGif(enabled)
+    }
+    fun setGifWechatOptimize(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.updateGifWechatOptimize(enabled)
+    }
+    fun setOrganizeByPlatformFolder(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.updateOrganizeByPlatformFolder(enabled)
+    }
+    fun setFilenameTemplate(template: String) = viewModelScope.launch {
+        settingsRepository.updateFilenameTemplate(template)
+        emitSnackbar("已保存文件命名模板")
     }
     fun retryWithPublicApi() {
         if (_inputText.value.isNotBlank()) {
@@ -590,7 +723,8 @@ class MainViewModel(
         private val settingsRepository: SettingsRepository,
         private val historyRepository: HistoryRepository,
         private val videoDownloader: VideoDownloader,
-        private val appUpdater: AppUpdater
+        private val appUpdater: AppUpdater,
+        private val networkProvider: NetworkClientProvider = NetworkClientProvider()
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -600,7 +734,8 @@ class MainViewModel(
                 settingsRepository,
                 historyRepository,
                 videoDownloader,
-                appUpdater
+                appUpdater,
+                networkProvider
             ) as T
         }
     }

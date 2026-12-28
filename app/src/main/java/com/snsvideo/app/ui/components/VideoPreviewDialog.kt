@@ -31,23 +31,24 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.snsvideo.app.ui.PreviewRequest
+import okhttp3.OkHttpClient
 
 @OptIn(UnstableApi::class)
 @Composable
 fun VideoPreviewDialog(
     request: PreviewRequest,
+    okHttpClient: OkHttpClient,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
 
-    val exoPlayer = remember(request.stream.url) {
-        val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
+    val exoPlayer = remember(request.stream.url, okHttpClient) {
+        val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
             .apply {
                 if (request.stream.headers.isNotEmpty()) {
                     setDefaultRequestProperties(request.stream.headers)

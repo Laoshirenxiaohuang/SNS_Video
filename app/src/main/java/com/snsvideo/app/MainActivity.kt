@@ -21,7 +21,8 @@ class MainActivity : ComponentActivity() {
             settingsRepository = app.settingsRepository,
             historyRepository = app.historyRepository,
             videoDownloader = app.videoDownloader,
-            appUpdater = app.appUpdater
+            appUpdater = app.appUpdater,
+            networkProvider = app.networkProvider
         )
     }
 

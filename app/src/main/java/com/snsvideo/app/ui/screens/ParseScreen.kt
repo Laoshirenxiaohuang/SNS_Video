@@ -26,14 +26,16 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Link
-import androidx.compose.material.icons.outlined.Login
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material3.AssistChip
@@ -74,7 +76,9 @@ import coil.request.ImageRequest
 import com.snsvideo.app.model.AppSettings
 import com.snsvideo.app.model.HistoryItem
 import com.snsvideo.app.model.Platform
+import com.snsvideo.app.model.toSelectableAssets
 import com.snsvideo.app.network.CookieUtils
+import com.snsvideo.app.parser.UrlExtractor
 import com.snsvideo.app.ui.ClipboardCandidate
 import com.snsvideo.app.ui.MainViewModel
 import com.snsvideo.app.ui.ParseUiState
@@ -92,6 +96,8 @@ fun ParseScreen(
     selectedAssetIds: Set<String>,
     editableTitle: String,
     recentHistory: List<HistoryItem>,
+    duplicateHistoryItem: HistoryItem?,
+    batchParseProgress: String?,
     settings: AppSettings,
     isBootstrappingGuests: Boolean,
     viewModel: MainViewModel,
@@ -305,12 +311,17 @@ fun ParseScreen(
                                 Text("粘贴")
                             }
 
+                            val detectedUrlsCount = UrlExtractor.extractAllUrls(inputText).distinct().size
                             Button(
                                 onClick = {
                                     focusManager.clearFocus()
-                                    viewModel.startParse()
+                                    if (detectedUrlsCount >= 2) {
+                                        viewModel.startBatchParseAndDownload()
+                                    } else {
+                                        viewModel.startParse()
+                                    }
                                 },
-                                enabled = parseState !is ParseUiState.Parsing,
+                                enabled = parseState !is ParseUiState.Parsing && batchParseProgress == null,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .weight(1f)
@@ -322,8 +333,44 @@ fun ParseScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text(if (parseState is ParseUiState.Parsing) "解析中…" else "开始解析")
+                                Text(
+                                    when {
+                                        batchParseProgress != null -> "批量处理中…"
+                                        parseState is ParseUiState.Parsing -> "解析中…"
+                                        detectedUrlsCount >= 2 -> "批量解析下载 ($detectedUrlsCount)"
+                                        else -> "开始解析"
+                                    }
+                                )
                             }
+                        }
+                    }
+                }
+            }
+
+            // Batch Progress Card
+            if (batchParseProgress != null) {
+                item {
+                    OutlinedCard(
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = batchParseProgress,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                            )
                         }
                     }
                 }
@@ -431,7 +478,7 @@ fun ParseScreen(
                                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                         ) {
                                             Icon(
-                                                Icons.Outlined.Login,
+                                                Icons.AutoMirrored.Outlined.Login,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(16.dp)
                                             )
@@ -485,8 +532,26 @@ fun ParseScreen(
                         selectedStreamId = selectedStreamId,
                         selectedAssetIds = selectedAssetIds,
                         editableTitle = editableTitle,
+                        duplicateHistoryItem = duplicateHistoryItem,
+                        onOpenDuplicate = { dup ->
+                            dup.savedUri?.let { uriStr ->
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(Uri.parse(uriStr), dup.mimeType)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                    )
+                                }.onFailure {
+                                    viewModel.emitSnackbar("无法直接打开文件，请前往相册查看")
+                                }
+                            }
+                        },
                         onSelectStream = { viewModel.selectStream(it) },
                         onToggleAsset = { viewModel.toggleAssetSelection(it) },
+                        onPreviewAssetAt = { idx ->
+                            viewModel.openImagePreview(parseState.media.toSelectableAssets(), idx)
+                        },
                         onSelectAllAssets = { viewModel.selectAllAssets(parseState.media) },
                         onInvertAssets = { viewModel.invertAssetSelection(parseState.media) },
                         onClearAssets = { viewModel.clearAssetSelection() },
@@ -500,6 +565,13 @@ fun ParseScreen(
                             clipboard.setText(AnnotatedString(url))
                             viewModel.emitSnackbar("已复制无水印直链")
                         },
+                        onCopyCaption = {
+                            clipboard.setText(AnnotatedString(parseState.media.title))
+                            viewModel.emitSnackbar("已复制原帖文案")
+                        },
+                        onExtractAudio = { viewModel.extractAudioFromSelectedStream(parseState.media) },
+                        onSelectBiliPage = { page -> viewModel.selectBiliPage(page) },
+                        onDownloadAllBiliPages = { viewModel.downloadAllBiliPages(parseState.media) },
                         onSaveCover = { viewModel.downloadCover(parseState.media) }
                     )
                 }

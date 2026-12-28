@@ -4,8 +4,10 @@ import com.snsvideo.app.model.AppSettings
 import com.snsvideo.app.model.Platform
 import com.snsvideo.app.model.ProxyType
 import com.snsvideo.app.parser.PlatformDetector
+import com.snsvideo.app.parser.WatermarkSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -33,12 +35,16 @@ data class HttpResponseData(
 
 class NetworkClientProvider {
 
+    @Volatile
+    var latestSettings: AppSettings = AppSettings()
+
     private var cachedProxyKey: String? = null
     private var cachedApiClient: OkHttpClient? = null
     private var cachedFastClient: OkHttpClient? = null
     private var cachedFastNoRedirectClient: OkHttpClient? = null
     private var cachedDownloadClient: OkHttpClient? = null
     private var cachedNoRedirectClient: OkHttpClient? = null
+    private var cachedImageClient: OkHttpClient? = null
 
     @Synchronized
     private fun proxyKey(settings: AppSettings): String {
@@ -95,6 +101,34 @@ class NetworkClientProvider {
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
+        cachedImageClient = buildBaseBuilder(settings)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val resp = chain.proceed(req)
+                if (!resp.isSuccessful && (resp.code == 404 || resp.code == 403)) {
+                    val fallback = WatermarkSanitizer.weiboOslargeFallbackUrl(req.url.toString())
+                    if (fallback != null) {
+                        resp.close()
+                        val retryReq = req.newBuilder().url(fallback).build()
+                        return@addInterceptor chain.proceed(retryReq)
+                    }
+                }
+                resp
+            }
+            .build()
+    }
+
+    fun imageClient(settings: AppSettings = latestSettings): OkHttpClient {
+        ensureClients(settings)
+        return cachedImageClient!!
+    }
+
+    val dynamicImageCallFactory: Call.Factory = Call.Factory { request ->
+        imageClient(latestSettings).newCall(request)
     }
 
     fun apiClient(settings: AppSettings): OkHttpClient {

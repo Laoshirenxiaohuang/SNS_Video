@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.snsvideo.app.media.MediaMuxHelper
 import com.snsvideo.app.media.MotionPhotoMuxer
 import com.snsvideo.app.media.VideoToGifConverter
 import com.snsvideo.app.model.AppSettings
@@ -18,7 +19,10 @@ import com.snsvideo.app.model.ImageItem
 import com.snsvideo.app.model.MediaAsset
 import com.snsvideo.app.model.MediaType
 import com.snsvideo.app.model.ParsedMedia
+import com.snsvideo.app.model.Platform
 import com.snsvideo.app.model.VideoStream
+import com.snsvideo.app.model.formatDownloadFilename
+import com.snsvideo.app.model.formatFileSize
 import com.snsvideo.app.model.sanitizeFileName
 import com.snsvideo.app.network.NetworkClientProvider
 import com.snsvideo.app.parser.WatermarkSanitizer
@@ -74,22 +78,65 @@ class VideoDownloader(
     ): DownloadTask {
         updateMaxConcurrent(settings.maxConcurrentDownloads)
         val taskId = UUID.randomUUID().toString()
+        val formattedTitle = formatDownloadFilename(
+            template = settings.filenameTemplate,
+            title = customTitle.ifBlank { media.title },
+            author = media.author,
+            platform = media.platform,
+            id = media.id
+        )
         val task = DownloadTask(
             id = taskId,
             mediaId = media.id,
             platform = media.platform,
-            title = customTitle.ifBlank { media.title },
+            title = formattedTitle,
             qualityLabel = stream.quality,
             coverUrl = media.coverUrl,
             coverHeaders = media.coverHeaders,
             sourceUrl = media.sourceUrl,
             targetUrl = stream.url,
+            audioTargetUrl = stream.audioUrl,
             headers = stream.headers,
             mimeType = stream.mimeType,
             status = DownloadStatus.QUEUED
         )
         _tasks.update { listOf(task) + it }
         launchTask(task, settings, media.author, if (stream.isAudioOnly) MediaType.AUDIO else media.mediaType)
+        return task
+    }
+
+    fun enqueueAudioExtract(
+        media: ParsedMedia,
+        stream: VideoStream,
+        customTitle: String,
+        settings: AppSettings
+    ): DownloadTask {
+        updateMaxConcurrent(settings.maxConcurrentDownloads)
+        val taskId = UUID.randomUUID().toString()
+        val formattedTitle = formatDownloadFilename(
+            template = settings.filenameTemplate,
+            title = customTitle.ifBlank { media.title },
+            author = media.author,
+            platform = media.platform,
+            id = media.id
+        )
+        val task = DownloadTask(
+            id = taskId,
+            mediaId = "${media.id}_audio_ext",
+            platform = media.platform,
+            title = formattedTitle,
+            qualityLabel = "提取纯音频 (M4A)",
+            coverUrl = media.coverUrl,
+            coverHeaders = media.coverHeaders,
+            sourceUrl = media.sourceUrl,
+            targetUrl = stream.audioUrl ?: stream.url,
+            extractAudioOnly = stream.audioUrl.isNullOrBlank(),
+            headers = stream.headers,
+            mimeType = "audio/mp4",
+            status = DownloadStatus.QUEUED
+        )
+        _tasks.update { listOf(task) + it }
+        launchTask(task, settings, media.author, MediaType.AUDIO)
         return task
     }
 
@@ -256,6 +303,7 @@ class VideoDownloader(
         author: String,
         mediaType: MediaType
     ) {
+        DownloadForegroundService.start(context)
         val job = scope.launch {
             semaphore.withPermit {
                 try {
@@ -263,7 +311,9 @@ class VideoDownloader(
                     when {
                         task.isBatch -> executeBatchDownload(task, settings, author)
                         task.isGallery -> executeGalleryDownload(task, settings, author)
+                        task.extractAudioOnly -> executeAudioExtractDownload(task, settings, author)
                         task.mimeType == "image/gif" -> executeGifConversionDownload(task, settings, author)
+                        !task.audioTargetUrl.isNullOrBlank() -> executeDashMuxDownload(task, settings, author)
                         else -> executeSingleDownload(task, settings, author, mediaType)
                     }
                 } catch (_: CancellationException) {
@@ -308,11 +358,13 @@ class VideoDownloader(
             }
 
             updateTask(task.id) { it.copy(currentItemStatus = "正在编码为真 GIF 动图…") }
-            val saved = writeToMediaStore(fileName, "image/gif") { out ->
+            val maxGifBytes = if (settings.gifWechatOptimize) 4_800_000L else 0L
+            val saved = writeToMediaStore(fileName, "image/gif", platformSubfolder(task.platform, settings)) { out ->
                 val countingOut = CountingOutputStream(out)
                 VideoToGifConverter.convertMp4ToGif(
                     mp4File = tempMp4,
                     outputStream = countingOut,
+                    maxFileSizeBytes = maxGifBytes,
                     onProgress = { pct ->
                         updateTask(task.id) {
                             it.copy(currentItemStatus = "正在编码真 GIF 动图 ${(pct * 100).toInt()}%")
@@ -393,7 +445,7 @@ class VideoDownloader(
                             }
                             val motionBytes = MotionPhotoMuxer.buildMotionPhoto(imgBytes, tempVideo, tempMp4)
                             val mvName = "MVIMG_${safeBase}_${seq}_${System.currentTimeMillis() % 10000}.jpg"
-                            val saved = writeToMediaStore(mvName, "image/jpeg") { out ->
+                            val saved = writeToMediaStore(mvName, "image/jpeg", platformSubfolder(task.platform, settings)) { out ->
                                 out.write(motionBytes)
                                 motionBytes.size.toLong()
                             }
@@ -403,7 +455,7 @@ class VideoDownloader(
                             lastMime = "image/jpeg"
                         } else {
                             val ext = guessExtension(img.url, "image/jpeg")
-                            val imgSaved = writeToMediaStore("${safeBase}_${seq}.$ext", "image/jpeg") { out ->
+                            val imgSaved = writeToMediaStore("${safeBase}_${seq}.$ext", "image/jpeg", platformSubfolder(task.platform, settings)) { out ->
                                 out.write(imgBytes)
                                 imgBytes.size.toLong()
                             }
@@ -416,7 +468,7 @@ class VideoDownloader(
                         if (settings.alsoSaveLivePhotoVideo || !settings.saveLivePhotoAsMotionPhoto) {
                             val readyMp4 = MotionPhotoMuxer.remuxToMp4IfNeeded(tempVideo, tempMp4)
                             val vidName = "${safeBase}_live_${seq}.mp4"
-                            val vidSaved = writeToMediaStore(vidName, "video/mp4") { out ->
+                            val vidSaved = writeToMediaStore(vidName, "video/mp4", platformSubfolder(task.platform, settings)) { out ->
                                 readyMp4.inputStream().use { input -> input.copyTo(out) }
                             }
                             totalWritten += vidSaved.bytesWritten
@@ -444,9 +496,10 @@ class VideoDownloader(
                             updateTask(task.id) {
                                 it.copy(currentItemStatus = "[$seq/$totalCount] 正在编码真 GIF 动图…")
                             }
-                            val saved = writeToMediaStore("${safeBase}_${seq}.gif", "image/gif") { out ->
+                            val maxGifBytes = if (settings.gifWechatOptimize) 4_800_000L else 0L
+                            val saved = writeToMediaStore("${safeBase}_${seq}.gif", "image/gif", platformSubfolder(task.platform, settings)) { out ->
                                 val cout = CountingOutputStream(out)
-                                VideoToGifConverter.convertMp4ToGif(tempMp4, cout)
+                                VideoToGifConverter.convertMp4ToGif(tempMp4, cout, maxFileSizeBytes = maxGifBytes)
                                 cout.bytesWritten
                             }
                             totalWritten += saved.bytesWritten
@@ -454,7 +507,7 @@ class VideoDownloader(
                             lastDisplayPath = saved.displayPath
                             lastMime = "image/gif"
                         } else {
-                            val saved = writeToMediaStore("${safeBase}_${seq}.mp4", "video/mp4") { out ->
+                            val saved = writeToMediaStore("${safeBase}_${seq}.mp4", "video/mp4", platformSubfolder(task.platform, settings)) { out ->
                                 tempMp4.inputStream().use { it.copyTo(out) }
                             }
                             totalWritten += saved.bytesWritten
@@ -472,7 +525,7 @@ class VideoDownloader(
                     updateTask(task.id) {
                         it.copy(currentItemStatus = "[$seq/$totalCount] 正在保存图片…")
                     }
-                    val saved = saveUrlDirectly(img.url, img.headers, settings, "${safeBase}_${seq}", "image/jpeg")
+                    val saved = saveUrlDirectly(img.url, img.headers, settings, "${safeBase}_${seq}", "image/jpeg", platformSubfolder(task.platform, settings))
                     totalWritten += saved.bytesWritten
                     lastUri = saved.uri
                     lastDisplayPath = saved.displayPath
@@ -484,7 +537,7 @@ class VideoDownloader(
                     updateTask(task.id) {
                         it.copy(currentItemStatus = "[$seq/$totalCount] 正在下载${asset.kind.label}…")
                     }
-                    val saved = saveUrlDirectly(stream.url, stream.headers, settings, "${safeBase}_${seq}", stream.mimeType)
+                    val saved = saveUrlDirectly(stream.url, stream.headers, settings, "${safeBase}_${seq}", stream.mimeType, platformSubfolder(task.platform, settings))
                     totalWritten += saved.bytesWritten
                     lastUri = saved.uri
                     lastDisplayPath = saved.displayPath
@@ -537,6 +590,133 @@ class VideoDownloader(
         )
     }
 
+    private suspend fun executeAudioExtractDownload(
+        task: DownloadTask,
+        settings: AppSettings,
+        author: String
+    ) {
+        val tempVideo = File(context.cacheDir, "aext_src_${task.id}.mp4")
+        val tempM4a = File(context.cacheDir, "aext_out_${task.id}.m4a")
+        val fileName = "${sanitizeFileName(task.title)}_${System.currentTimeMillis() % 100000}.m4a"
+        try {
+            updateTask(task.id) { it.copy(currentItemStatus = "正在下载视频以提取音轨…") }
+            downloadUrlToFile(task.targetUrl, task.headers, settings, tempVideo) { dl, total ->
+                updateTask(task.id) { it.copy(downloadedBytes = dl, totalBytes = total) }
+            }
+            updateTask(task.id) { it.copy(currentItemStatus = "正在无损提取纯音频…") }
+            val ok = MediaMuxHelper.extractAudioToM4a(tempVideo, tempM4a)
+            if (!ok) {
+                throw IllegalStateException("该视频不包含可提取的音轨")
+            }
+            val saved = writeToMediaStore(fileName, "audio/mp4", platformSubfolder(task.platform, settings)) { out ->
+                tempM4a.inputStream().use { it.copyTo(out) }
+            }
+            updateTask(task.id) {
+                it.copy(
+                    status = DownloadStatus.COMPLETED,
+                    downloadedBytes = saved.bytesWritten,
+                    totalBytes = saved.bytesWritten,
+                    speedBytesPerSec = 0L,
+                    currentItemStatus = null,
+                    savedUri = saved.uri.toString(),
+                    savedDisplayPath = saved.displayPath,
+                    mimeType = "audio/mp4"
+                )
+            }
+            historyRepository.upsert(
+                HistoryItem(
+                    id = "${task.mediaId}_m4a",
+                    platform = task.platform,
+                    sourceUrl = task.sourceUrl,
+                    title = task.title,
+                    author = author,
+                    coverUrl = task.coverUrl,
+                    coverHeaders = task.coverHeaders,
+                    mediaType = MediaType.AUDIO,
+                    qualityLabel = "提取纯音频 (M4A)",
+                    sizeBytes = saved.bytesWritten,
+                    savedUri = saved.uri.toString(),
+                    savedDisplayPath = saved.displayPath,
+                    mimeType = "audio/mp4",
+                    downloaded = true
+                )
+            )
+        } finally {
+            runCatching { tempVideo.delete() }
+            runCatching { tempM4a.delete() }
+        }
+    }
+
+    private suspend fun executeDashMuxDownload(
+        task: DownloadTask,
+        settings: AppSettings,
+        author: String
+    ) {
+        val audioUrl = task.audioTargetUrl ?: return executeSingleDownload(task, settings, author, MediaType.VIDEO)
+        val tempVideo = File(context.cacheDir, "dash_v_${task.id}.m4s")
+        val tempAudio = File(context.cacheDir, "dash_a_${task.id}.m4s")
+        val tempOut = File(context.cacheDir, "dash_out_${task.id}.mp4")
+        val fileName = "${sanitizeFileName(task.title)}_${System.currentTimeMillis() % 100000}.mp4"
+        try {
+            updateTask(task.id) { it.copy(currentItemStatus = "正在下载 DASH 视频轨…") }
+            var videoDownloaded = 0L
+            var videoTotal = -1L
+            downloadUrlToFile(task.targetUrl, task.headers, settings, tempVideo) { dl, total ->
+                videoDownloaded = dl
+                videoTotal = total
+                updateTask(task.id) { it.copy(downloadedBytes = dl, totalBytes = total) }
+            }
+            updateTask(task.id) { it.copy(currentItemStatus = "正在下载 DASH 音频轨…") }
+            downloadUrlToFile(audioUrl, task.headers, settings, tempAudio) { dl, total ->
+                updateTask(task.id) {
+                    it.copy(
+                        downloadedBytes = videoDownloaded + dl,
+                        totalBytes = if (videoTotal > 0 && total > 0) videoTotal + total else -1L
+                    )
+                }
+            }
+            updateTask(task.id) { it.copy(currentItemStatus = "正在无损混流音视频…") }
+            MediaMuxHelper.muxVideoAndAudio(tempVideo, tempAudio, tempOut)
+            val saved = writeToMediaStore(fileName, "video/mp4", platformSubfolder(task.platform, settings)) { out ->
+                tempOut.inputStream().use { it.copyTo(out) }
+            }
+            updateTask(task.id) {
+                it.copy(
+                    status = DownloadStatus.COMPLETED,
+                    downloadedBytes = saved.bytesWritten,
+                    totalBytes = saved.bytesWritten,
+                    speedBytesPerSec = 0L,
+                    currentItemStatus = null,
+                    savedUri = saved.uri.toString(),
+                    savedDisplayPath = saved.displayPath,
+                    mimeType = "video/mp4"
+                )
+            }
+            historyRepository.upsert(
+                HistoryItem(
+                    id = "${task.mediaId}_${task.qualityLabel}",
+                    platform = task.platform,
+                    sourceUrl = task.sourceUrl,
+                    title = task.title,
+                    author = author,
+                    coverUrl = task.coverUrl,
+                    coverHeaders = task.coverHeaders,
+                    mediaType = MediaType.VIDEO,
+                    qualityLabel = task.qualityLabel,
+                    sizeBytes = saved.bytesWritten,
+                    savedUri = saved.uri.toString(),
+                    savedDisplayPath = saved.displayPath,
+                    mimeType = "video/mp4",
+                    downloaded = true
+                )
+            )
+        } finally {
+            runCatching { tempVideo.delete() }
+            runCatching { tempAudio.delete() }
+            runCatching { tempOut.delete() }
+        }
+    }
+
     private suspend fun executeSingleDownload(
         task: DownloadTask,
         settings: AppSettings,
@@ -545,62 +725,89 @@ class VideoDownloader(
     ) {
         val ext = guessExtension(task.targetUrl, task.mimeType)
         val fileName = "${sanitizeFileName(task.title)}_${System.currentTimeMillis() % 100000}.$ext"
+        val partFile = File(context.cacheDir, "dl_${task.mediaId.hashCode()}_${task.qualityLabel.hashCode()}.part")
+        val existingBytes = if (partFile.exists()) partFile.length() else 0L
 
-        executeWithWeiboFallback(task.targetUrl, task.headers, settings).use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("服务器返回错误 (HTTP ${response.code})")
-            }
-            val body = response.body ?: throw IllegalStateException("响应体为空")
-            val totalBytes = body.contentLength()
-            val effectiveMime = normalizeMimeType(
-                response.header("Content-Type")?.substringBefore(";")?.trim(),
-                task.mimeType,
-                ext
-            )
+        val headersWithRange = if (existingBytes > 0L) {
+            task.headers + ("Range" to "bytes=$existingBytes-")
+        } else {
+            task.headers
+        }
 
-            updateTask(task.id) { it.copy(totalBytes = totalBytes) }
+        val response = executeWithWeiboFallback(task.targetUrl, headersWithRange, settings)
+        response.use { resp ->
+            if (resp.code == 416 && existingBytes > 0L) {
+                // Already fully downloaded in partFile
+            } else if (!resp.isSuccessful) {
+                throw IllegalStateException("服务器返回错误 (HTTP ${resp.code})")
+            } else {
+                val body = resp.body ?: throw IllegalStateException("响应体为空")
+                val isResumed = resp.code == 206 && existingBytes > 0L
+                val contentLength = body.contentLength()
+                val totalBytes = when {
+                    isResumed && contentLength > 0L -> existingBytes + contentLength
+                    contentLength > 0L -> contentLength
+                    else -> -1L
+                }
+                val startOffset = if (isResumed) existingBytes else 0L
+                updateTask(task.id) {
+                    it.copy(
+                        downloadedBytes = startOffset,
+                        totalBytes = totalBytes,
+                        currentItemStatus = if (isResumed) "已从 ${formatFileSize(startOffset)} 断点续传…" else null
+                    )
+                }
 
-            val savedTarget = writeToMediaStore(fileName, effectiveMime) { outputStream ->
                 val buffer = ByteArray(16 * 1024)
-                var downloaded = 0L
+                var downloaded = startOffset
                 var lastReportTime = System.currentTimeMillis()
-                var lastReportBytes = 0L
+                var lastReportBytes = startOffset
                 var smoothedSpeed = 0.0
 
-                body.byteStream().use { input ->
-                    while (true) {
-                        if (!scope.isActive) throw CancellationException()
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        outputStream.write(buffer, 0, read)
-                        downloaded += read
+                FileOutputStream(partFile, isResumed).use { fos ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            if (!scope.isActive) throw CancellationException()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            fos.write(buffer, 0, read)
+                            downloaded += read
 
-                        val now = System.currentTimeMillis()
-                        val elapsed = now - lastReportTime
-                        if (elapsed >= 250L) {
-                            val instantSpeed = ((downloaded - lastReportBytes) * 1000.0) / elapsed.coerceAtLeast(1L)
-                            smoothedSpeed = if (smoothedSpeed == 0.0) instantSpeed else (smoothedSpeed * 0.65 + instantSpeed * 0.35)
-                            lastReportTime = now
-                            lastReportBytes = downloaded
-                            updateTask(task.id) {
-                                it.copy(
-                                    downloadedBytes = downloaded,
-                                    totalBytes = totalBytes,
-                                    speedBytesPerSec = smoothedSpeed.toLong()
-                                )
+                            val now = System.currentTimeMillis()
+                            val elapsed = now - lastReportTime
+                            if (elapsed >= 250L) {
+                                val instantSpeed = ((downloaded - lastReportBytes) * 1000.0) / elapsed.coerceAtLeast(1L)
+                                smoothedSpeed = if (smoothedSpeed == 0.0) instantSpeed else (smoothedSpeed * 0.65 + instantSpeed * 0.35)
+                                lastReportTime = now
+                                lastReportBytes = downloaded
+                                updateTask(task.id) {
+                                    it.copy(
+                                        downloadedBytes = downloaded,
+                                        totalBytes = totalBytes,
+                                        speedBytesPerSec = smoothedSpeed.toLong()
+                                    )
+                                }
                             }
                         }
                     }
+                    fos.flush()
                 }
-                downloaded
             }
+
+            val serverMime = resp.header("Content-Type")?.substringBefore(";")?.trim()
+            val effectiveMime = normalizeMimeType(serverMime, task.mimeType, ext)
+            val savedTarget = writeToMediaStore(fileName, effectiveMime, platformSubfolder(task.platform, settings)) { out ->
+                partFile.inputStream().use { it.copyTo(out) }
+            }
+            runCatching { partFile.delete() }
 
             updateTask(task.id) {
                 it.copy(
                     status = DownloadStatus.COMPLETED,
                     downloadedBytes = savedTarget.bytesWritten,
-                    totalBytes = if (totalBytes > 0) totalBytes else savedTarget.bytesWritten,
+                    totalBytes = savedTarget.bytesWritten,
                     speedBytesPerSec = 0L,
+                    currentItemStatus = null,
                     savedUri = savedTarget.uri.toString(),
                     savedDisplayPath = savedTarget.displayPath,
                     mimeType = effectiveMime
@@ -639,7 +846,7 @@ class VideoDownloader(
         var lastDisplayPath: String? = null
 
         task.galleryImages.forEachIndexed { index, img ->
-            val saved = saveUrlDirectly(img.url, img.headers, settings, "${safeBase}_${index + 1}", "image/jpeg")
+            val saved = saveUrlDirectly(img.url, img.headers, settings, "${safeBase}_${index + 1}", "image/jpeg", platformSubfolder(task.platform, settings))
             totalWritten += saved.bytesWritten
             lastUri = saved.uri
             lastDisplayPath = saved.displayPath
@@ -708,12 +915,17 @@ class VideoDownloader(
         return response
     }
 
+    private fun platformSubfolder(platform: Platform, settings: AppSettings): String? {
+        return if (settings.organizeByPlatformFolder) sanitizeFileName(platform.shortLabel, maxLength = 20) else null
+    }
+
     private suspend fun saveUrlDirectly(
         url: String,
         headers: Map<String, String>,
         settings: AppSettings,
         baseName: String,
-        fallbackMime: String
+        fallbackMime: String,
+        subfolder: String? = null
     ): SavedResult {
         executeWithWeiboFallback(url, headers, settings).use { response ->
             if (!response.isSuccessful) {
@@ -724,7 +936,7 @@ class VideoDownloader(
             val ext = guessExtension(url, serverMime ?: fallbackMime)
             val mime = normalizeMimeType(serverMime, fallbackMime, ext)
             val fileName = "${baseName}_${System.currentTimeMillis() % 10000}.$ext"
-            val result = writeToMediaStore(fileName, mime) { out ->
+            val result = writeToMediaStore(fileName, mime, subfolder) { out ->
                 val buffer = ByteArray(16 * 1024)
                 var written = 0L
                 body.byteStream().use { input ->
@@ -786,16 +998,18 @@ class VideoDownloader(
     private suspend fun writeToMediaStore(
         fileName: String,
         mimeType: String,
+        subfolder: String? = null,
         writer: suspend (OutputStream) -> Long
     ): SavedResult {
         val isAudio = mimeType.startsWith("audio/")
         val isImage = mimeType.startsWith("image/")
 
-        val folderName = when {
+        val baseFolder = when {
             isAudio -> "Music/SNS_Video"
             isImage -> "Pictures/SNS_Video"
             else -> "Movies/SNS_Video"
         }
+        val folderName = if (!subfolder.isNullOrBlank()) "$baseFolder/$subfolder" else baseFolder
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collection = when {
@@ -830,7 +1044,8 @@ class VideoDownloader(
                 isImage -> Environment.DIRECTORY_PICTURES
                 else -> Environment.DIRECTORY_MOVIES
             }
-            val targetDir = File(Environment.getExternalStoragePublicDirectory(dirType), "SNS_Video")
+            val sub = if (!subfolder.isNullOrBlank()) "SNS_Video/$subfolder" else "SNS_Video"
+            val targetDir = File(Environment.getExternalStoragePublicDirectory(dirType), sub)
             if (!targetDir.exists()) targetDir.mkdirs()
             val outFile = File(targetDir, fileName)
             val bytes = FileOutputStream(outFile).use { out -> writer(out) }

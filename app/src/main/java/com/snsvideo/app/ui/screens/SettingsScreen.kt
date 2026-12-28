@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.outlined.Api
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Check
@@ -34,7 +35,6 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GifBox
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Login
 import androidx.compose.material.icons.outlined.MotionPhotosOn
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Speed
@@ -104,6 +104,7 @@ fun SettingsScreen(
     var showCookieDialog by remember { mutableStateOf(false) }
     var showApiDialog by remember { mutableStateOf(false) }
     var showMirrorDialog by remember { mutableStateOf(false) }
+    var showTemplateDialog by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -338,9 +339,30 @@ fun SettingsScreen(
                     SwitchPreferenceRow(
                         icon = Icons.Outlined.GifBox,
                         title = "X 平台 GIF 转为真 GIF 动图",
-                        subtitle = "本地纯 Kotlin GIF89a 编码保存，可直接发微信/QQ 表情",
+                        subtitle = "本地纯 Kotlin GIF89a 编码保存，含抖动优化渐变画质",
                         checked = settings.saveXAnimatedGifAsGif,
                         onCheckedChange = { viewModel.setSaveXAnimatedGifAsGif(it) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                    SwitchPreferenceRow(
+                        title = "GIF 微信表情体积优化（< 5 MB）",
+                        subtitle = "自动降级分辨率与帧率，确保可直接添加为微信表情包",
+                        checked = settings.gifWechatOptimize,
+                        onCheckedChange = { viewModel.setGifWechatOptimize(it) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                    SwitchPreferenceRow(
+                        title = "按平台自动分子目录保存",
+                        subtitle = "如 Pictures/SNS_Video/小红书、Movies/SNS_Video/抖音",
+                        checked = settings.organizeByPlatformFolder,
+                        onCheckedChange = { viewModel.setOrganizeByPlatformFolder(it) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                    ClickPreferenceRow(
+                        icon = Icons.Outlined.Edit,
+                        title = "自定义文件命名模板",
+                        subtitle = "当前：${settings.filenameTemplate}（支持 {title}/{author}/{platform}/{date}/{id}）",
+                        onClick = { showTemplateDialog = true }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
                     Column(
@@ -466,6 +488,17 @@ fun SettingsScreen(
             onSave = { prefix ->
                 viewModel.setGithubMirrorPrefix(prefix)
                 showMirrorDialog = false
+            }
+        )
+    }
+
+    if (showTemplateDialog) {
+        FilenameTemplateDialog(
+            currentTemplate = settings.filenameTemplate,
+            onDismiss = { showTemplateDialog = false },
+            onSave = { tpl ->
+                viewModel.setFilenameTemplate(tpl)
+                showTemplateDialog = false
             }
         )
     }
@@ -791,7 +824,7 @@ private fun CookieConfigDialog(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(
-                                    Icons.Outlined.Login,
+                                    Icons.AutoMirrored.Outlined.Login,
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
@@ -921,6 +954,61 @@ private fun GithubMirrorDialog(
         },
         confirmButton = {
             TextButton(onClick = { onSave(mirrorPrefix.trim()) }) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun FilenameTemplateDialog(
+    currentTemplate: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var template by remember { mutableStateOf(currentTemplate) }
+    val presets = listOf(
+        "仅标题" to "{title}",
+        "作者_标题" to "{author}_{title}",
+        "平台_日期_标题" to "{platform}_{date}_{title}"
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("自定义文件命名模板") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "可用占位符：{title} 标题、{author} 作者、{platform} 平台、{date} 日期、{id} 作品 ID。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    presets.forEach { (label, value) ->
+                        FilterChip(
+                            selected = template.trim() == value,
+                            onClick = { template = value },
+                            label = { Text(label, maxLines = 1) },
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = template,
+                    onValueChange = { template = it },
+                    label = { Text("命名模板") },
+                    placeholder = { Text("{author}_{title}") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(template.trim().ifBlank { "{title}" }) }) { Text("保存") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -59,7 +61,9 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.snsvideo.app.model.AssetKind
+import com.snsvideo.app.model.HistoryItem
 import com.snsvideo.app.model.MediaAsset
+import com.snsvideo.app.model.MediaPageItem
 import com.snsvideo.app.model.MediaType
 import com.snsvideo.app.model.ParsedMedia
 import com.snsvideo.app.model.formatDuration
@@ -73,8 +77,11 @@ fun MediaResultCard(
     selectedStreamId: String?,
     selectedAssetIds: Set<String>,
     editableTitle: String,
+    duplicateHistoryItem: HistoryItem? = null,
+    onOpenDuplicate: (HistoryItem) -> Unit = {},
     onSelectStream: (String) -> Unit,
     onToggleAsset: (String) -> Unit,
+    onPreviewAssetAt: (Int) -> Unit = {},
     onSelectAllAssets: () -> Unit,
     onInvertAssets: () -> Unit,
     onClearAssets: () -> Unit,
@@ -85,6 +92,10 @@ fun MediaResultCard(
     onDownloadGif: (Boolean) -> Unit,
     onPreview: () -> Unit,
     onCopyDirectUrl: (String) -> Unit,
+    onCopyCaption: () -> Unit = {},
+    onExtractAudio: () -> Unit = {},
+    onSelectBiliPage: (MediaPageItem) -> Unit = {},
+    onDownloadAllBiliPages: () -> Unit = {},
     onSaveCover: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -195,6 +206,39 @@ fun MediaResultCard(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (duplicateHistoryItem != null && !duplicateHistoryItem.savedUri.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "已下载过此作品 · ${duplicateHistoryItem.qualityLabel}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            TextButton(
+                                onClick = { onOpenDuplicate(duplicateHistoryItem) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("打开")
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = editableTitle,
                     onValueChange = onTitleChanged,
@@ -204,6 +248,60 @@ fun MediaResultCard(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                // Bilibili multi-P episode selector
+                if (media.pages.size > 1) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "分 P 选集（共 ${media.pages.size} 集）",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            TextButton(
+                                onClick = onDownloadAllBiliPages,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("全部入队", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            media.pages.take(20).forEach { p ->
+                                val isCurrent = media.title.contains("[P${p.index} ")
+                                FilterChip(
+                                    selected = isCurrent,
+                                    onClick = { onSelectBiliPage(p) },
+                                    label = {
+                                        Text(
+                                            text = "P${p.index} ${p.title}",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // Stream quality selector chips (for normal single video/audio or X GIF)
                 if (media.streams.isNotEmpty() && !hasMultiGrid && !isSingleLivePhoto) {
@@ -288,16 +386,18 @@ fun MediaResultCard(
 
                         val rows = selectableAssets.chunked(3)
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            rows.forEach { rowItems ->
+                            rows.forEachIndexed { rowIdx, rowItems ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    rowItems.forEach { asset ->
+                                    rowItems.forEachIndexed { colIdx, asset ->
+                                        val flatIndex = rowIdx * 3 + colIdx
                                         SelectableAssetTile(
                                             asset = asset,
                                             isSelected = asset.id in selectedAssetIds,
-                                            onClick = { onToggleAsset(asset.id) },
+                                            onPreview = { onPreviewAssetAt(flatIndex) },
+                                            onToggle = { onToggleAsset(asset.id) },
                                             modifier = Modifier.weight(1f)
                                         )
                                     }
@@ -458,30 +558,54 @@ fun MediaResultCard(
                 }
 
                 // Secondary utility actions
-                Row(
+                val copyTarget = selectedStream?.url ?: media.images.firstOrNull()?.url
+                val canExtractAudio = media.streams.any { !it.isAudioOnly } && media.streams.none { it.isAudioOnly }
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val copyTarget = selectedStream?.url ?: media.images.firstOrNull()?.url
                     if (!copyTarget.isNullOrBlank()) {
                         OutlinedButton(
                             onClick = { onCopyDirectUrl(copyTarget) },
                             shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(5.dp))
                             Text("复制直链", maxLines = 1)
+                        }
+                    }
+                    if (media.title.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = onCopyCaption,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("复制文案", maxLines = 1)
+                        }
+                    }
+                    if (canExtractAudio) {
+                        OutlinedButton(
+                            onClick = onExtractAudio,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Outlined.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("提取音频", maxLines = 1)
                         }
                     }
                     if (!media.coverUrl.isNullOrBlank() && media.mediaType != MediaType.IMAGE_GALLERY) {
                         OutlinedButton(
                             onClick = onSaveCover,
                             shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(5.dp))
                             Text("保存封面", maxLines = 1)
                         }
                     }
@@ -495,7 +619,8 @@ fun MediaResultCard(
 private fun SelectableAssetTile(
     asset: MediaAsset,
     isSelected: Boolean,
-    onClick: () -> Unit,
+    onPreview: () -> Unit,
+    onToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -508,7 +633,7 @@ private fun SelectableAssetTile(
             .clip(shape)
             .border(width = if (isSelected) 2.5.dp else 0.dp, color = borderColor, shape = shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .clickable(onClick = onClick)
+            .clickable(onClick = onPreview)
     ) {
         if (!asset.thumbnailUrl.isNullOrBlank()) {
             val req = ImageRequest.Builder(context)
@@ -532,28 +657,35 @@ private fun SelectableAssetTile(
             )
         }
 
-        // Top-right selection badge
+        // Top-right selection badge with generous touch target
         Box(
-            contentAlignment = Alignment.Center,
+            contentAlignment = Alignment.TopEnd,
             modifier = Modifier
                 .align(Alignment.TopEnd)
+                .size(40.dp)
+                .clickable(onClick = onToggle)
                 .padding(6.dp)
-                .size(22.dp)
-                .clip(CircleShape)
-                .background(if (isSelected) Color.White else Color.Black.copy(alpha = 0.35f))
-                .border(
-                    width = if (isSelected) 0.dp else 1.5.dp,
-                    color = if (isSelected) Color.Transparent else Color.White,
-                    shape = CircleShape
-                )
         ) {
-            if (isSelected) {
-                Icon(
-                    imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "已选",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(if (isSelected) Color.White else Color.Black.copy(alpha = 0.35f))
+                    .border(
+                        width = if (isSelected) 0.dp else 1.5.dp,
+                        color = if (isSelected) Color.Transparent else Color.White,
+                        shape = CircleShape
+                    )
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "已选",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
         }
 

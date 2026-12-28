@@ -37,6 +37,9 @@ class SettingsRepository(private val context: Context) {
         val SAVE_LIVE_PHOTO_MOTION = booleanPreferencesKey("save_live_photo_as_motion_photo")
         val ALSO_SAVE_LIVE_PHOTO_VIDEO = booleanPreferencesKey("also_save_live_photo_video")
         val SAVE_X_GIF_AS_GIF = booleanPreferencesKey("save_x_gif_as_gif")
+        val GIF_WECHAT_OPTIMIZE = booleanPreferencesKey("gif_wechat_optimize")
+        val ORGANIZE_BY_PLATFORM_FOLDER = booleanPreferencesKey("organize_by_platform_folder")
+        val FILENAME_TEMPLATE = stringPreferencesKey("filename_template")
         val CUSTOM_FALLBACK_API = stringPreferencesKey("custom_fallback_api_url")
         val AUTO_CHECK_UPDATE = booleanPreferencesKey("auto_check_update")
         val IGNORED_UPDATE_VERSION = stringPreferencesKey("ignored_update_version")
@@ -72,6 +75,9 @@ class SettingsRepository(private val context: Context) {
             saveLivePhotoAsMotionPhoto = prefs[Keys.SAVE_LIVE_PHOTO_MOTION] ?: true,
             alsoSaveLivePhotoVideo = prefs[Keys.ALSO_SAVE_LIVE_PHOTO_VIDEO] ?: false,
             saveXAnimatedGifAsGif = prefs[Keys.SAVE_X_GIF_AS_GIF] ?: true,
+            gifWechatOptimize = prefs[Keys.GIF_WECHAT_OPTIMIZE] ?: true,
+            organizeByPlatformFolder = prefs[Keys.ORGANIZE_BY_PLATFORM_FOLDER] ?: false,
+            filenameTemplate = prefs[Keys.FILENAME_TEMPLATE]?.takeIf { it.isNotBlank() } ?: "{title}",
             customFallbackApiUrl = prefs[Keys.CUSTOM_FALLBACK_API].orEmpty(),
             autoCheckUpdate = prefs[Keys.AUTO_CHECK_UPDATE] ?: true,
             ignoredUpdateVersion = prefs[Keys.IGNORED_UPDATE_VERSION].orEmpty(),
@@ -135,6 +141,18 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateSaveXAnimatedGifAsGif(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.SAVE_X_GIF_AS_GIF] = enabled }
+    }
+
+    suspend fun updateGifWechatOptimize(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.GIF_WECHAT_OPTIMIZE] = enabled }
+    }
+
+    suspend fun updateOrganizeByPlatformFolder(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.ORGANIZE_BY_PLATFORM_FOLDER] = enabled }
+    }
+
+    suspend fun updateFilenameTemplate(template: String) {
+        context.settingsDataStore.edit { it[Keys.FILENAME_TEMPLATE] = template.trim().ifBlank { "{title}" } }
     }
 
     suspend fun updateCustomFallbackApiUrl(url: String) {

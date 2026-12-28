@@ -2,6 +2,7 @@ package com.snsvideo.app.parser
 
 import com.snsvideo.app.model.AppSettings
 import com.snsvideo.app.model.ImageItem
+import com.snsvideo.app.model.MediaPageItem
 import com.snsvideo.app.model.MediaType
 import com.snsvideo.app.model.ParseException
 import com.snsvideo.app.model.ParseStep
@@ -126,24 +127,52 @@ class BilibiliParser(
         val cid = targetPage?.cid ?: meta.cid
 
         onProgress(ParseStep("正在提取播放直链…", 0.72f))
-        val qn = if (!userCookie.isNullOrBlank()) 80 else 64
-        val playUrl =
-            "https://api.bilibili.com/x/player/playurl?bvid=${meta.bvid}&cid=$cid&qn=$qn&fnval=1&platform=html5&high_quality=1"
-        val playResp = network.getString(playUrl, settings, headers)
-        if (!playResp.isSuccessful || playResp.body.isBlank()) {
-            throw ParseException(
-                message = "获取 B站 播放地址失败 (HTTP ${playResp.code})",
-                platform = Platform.BILIBILI
-            )
-        }
+        val dashQn = if (!userCookie.isNullOrBlank()) 120 else 80
+        val dashPlayUrl =
+            "https://api.bilibili.com/x/player/playurl?bvid=${meta.bvid}&cid=$cid&qn=$dashQn&fnval=16&fourk=1"
+        val dashStreams = runCatching {
+            val dashResp = network.getString(dashPlayUrl, settings, headers)
+            if (dashResp.isSuccessful && dashResp.body.isNotBlank()) {
+                parseDashPlayUrlJson(dashResp.body, headers)
+            } else {
+                emptyList()
+            }
+        }.getOrDefault(emptyList())
 
-        val streams = parsePlayUrlJson(playResp.body, headers)
+        val streams = if (dashStreams.any { !it.isAudioOnly }) {
+            dashStreams
+        } else {
+            val qn = if (!userCookie.isNullOrBlank()) 80 else 64
+            val playUrl =
+                "https://api.bilibili.com/x/player/playurl?bvid=${meta.bvid}&cid=$cid&qn=$qn&fnval=1&platform=html5&high_quality=1"
+            val playResp = network.getString(playUrl, settings, headers)
+            if (!playResp.isSuccessful || playResp.body.isBlank()) {
+                throw ParseException(
+                    message = "获取 B站 播放地址失败 (HTTP ${playResp.code})",
+                    platform = Platform.BILIBILI
+                )
+            }
+            parsePlayUrlJson(playResp.body, headers)
+        }
         if (streams.isEmpty()) {
             throw ParseException(
                 message = "未提取到可用的 B站 直链",
                 hint = "高画质/会员视频可点击下方按钮通过网页登录自动获取 B站 Cookie。",
                 platform = Platform.BILIBILI
             )
+        }
+
+        val pageItems = if (meta.pages.size > 1) {
+            meta.pages.map { p ->
+                MediaPageItem(
+                    index = p.page,
+                    title = p.part.ifBlank { "P${p.page}" },
+                    durationMs = p.durationSec * 1000L,
+                    pageUrl = "https://www.bilibili.com/video/${meta.bvid}?p=${p.page}"
+                )
+            }
+        } else {
+            emptyList()
         }
 
         val titleSuffix = if (meta.pages.size > 1 && targetPage != null) " [P${targetPage.page} ${targetPage.part}]" else ""
@@ -159,7 +188,8 @@ class BilibiliParser(
             coverHeaders = headers,
             durationMs = (targetPage?.durationSec ?: meta.durationSec) * 1000L,
             mediaType = MediaType.VIDEO,
-            streams = streams
+            streams = streams,
+            pages = pageItems
         )
     }
 
@@ -298,6 +328,94 @@ class BilibiliParser(
             }.orEmpty()
 
             return BiliMeta(bvid, cid, title, author, avatar, cover, durationSec, pages)
+        }
+
+        fun parseDashPlayUrlJson(rawJson: String, headers: Map<String, String>): List<VideoStream> {
+            val root = runCatching { json.parseToJsonElement(rawJson).asObj() }.getOrNull() ?: return emptyList()
+            if (root["code"].asInt() != 0) return emptyList()
+            val data = root["data"].asObj() ?: return emptyList()
+            val dash = data["dash"].asObj() ?: return emptyList()
+
+            val bestAudio = dash["audio"].asArr()
+                ?.mapNotNull { it.asObj() }
+                ?.maxByOrNull { it["bandwidth"].asLong() ?: 0L }
+            val bestAudioUrl = (bestAudio?.get("baseUrl").asStr() ?: bestAudio?.get("base_url").asStr())
+                ?.takeIf { it.isNotBlank() }
+
+            val videoObjs = dash["video"].asArr()?.mapNotNull { it.asObj() }.orEmpty()
+            if (videoObjs.isEmpty()) return emptyList()
+
+            val chosenByQn = linkedMapOf<Int, kotlinx.serialization.json.JsonObject>()
+            for (v in videoObjs) {
+                val qn = v["id"].asInt() ?: continue
+                val url = (v["baseUrl"].asStr() ?: v["base_url"].asStr()).orEmpty()
+                if (url.isBlank()) continue
+                val codecs = v["codecs"].asStr().orEmpty()
+                val existing = chosenByQn[qn]
+                if (existing == null) {
+                    chosenByQn[qn] = v
+                } else {
+                    val existingCodecs = existing["codecs"].asStr().orEmpty()
+                    val isAvc = codecs.startsWith("avc", ignoreCase = true)
+                    val existingIsAvc = existingCodecs.startsWith("avc", ignoreCase = true)
+                    val bw = v["bandwidth"].asLong() ?: 0L
+                    val existingBw = existing["bandwidth"].asLong() ?: 0L
+                    if ((isAvc && !existingIsAvc) || (isAvc == existingIsAvc && bw > existingBw)) {
+                        chosenByQn[qn] = v
+                    }
+                }
+            }
+
+            val streams = chosenByQn.entries
+                .sortedByDescending { it.key }
+                .mapNotNull { (qn, v) ->
+                    val url = (v["baseUrl"].asStr() ?: v["base_url"].asStr())?.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
+                    val width = v["width"].asInt() ?: 0
+                    val height = v["height"].asInt() ?: 0
+                    val bw = v["bandwidth"].asLong() ?: 0L
+                    val qualityName = when (qn) {
+                        127 -> "8K"
+                        120 -> "4K"
+                        116 -> "1080P60"
+                        112 -> "1080P+"
+                        80 -> "1080P"
+                        64 -> "720P"
+                        32 -> "480P"
+                        16 -> "360P"
+                        else -> if (height > 0) "${height}P" else "MP4"
+                    }
+                    VideoStream(
+                        id = "bili_dash_$qn",
+                        label = "$qualityName DASH 无水印",
+                        url = url,
+                        quality = qualityName,
+                        mimeType = "video/mp4",
+                        bitrate = bw,
+                        width = width,
+                        height = height,
+                        watermarkFree = true,
+                        audioUrl = bestAudioUrl,
+                        headers = headers
+                    )
+                }.toMutableList()
+
+            if (!bestAudioUrl.isNullOrBlank()) {
+                streams.add(
+                    VideoStream(
+                        id = "bili_dash_audio",
+                        label = "仅音频 (M4A)",
+                        url = bestAudioUrl,
+                        quality = "音频",
+                        mimeType = "audio/mp4",
+                        bitrate = bestAudio?.get("bandwidth")?.asLong() ?: 0L,
+                        isAudioOnly = true,
+                        watermarkFree = true,
+                        headers = headers
+                    )
+                )
+            }
+            return streams
         }
 
         fun parsePlayUrlJson(rawJson: String, headers: Map<String, String>): List<VideoStream> {
