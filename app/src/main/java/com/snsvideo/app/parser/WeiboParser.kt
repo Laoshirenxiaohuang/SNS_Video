@@ -80,7 +80,7 @@ class WeiboParser(
             }
 
             if (ajaxResp != null && ajaxResp.isSuccessful && ajaxResp.body.trimStart().startsWith("{")) {
-                val direct = parseMobileStatusJson(ajaxResp.body, sourceUrl, resolvedUrl, statusId)
+                val direct = parseMobileStatusJson(ajaxResp.body, sourceUrl, resolvedUrl, statusId, settings.preferNoWatermark)
                 if (direct != null && (direct.streams.isNotEmpty() || direct.images.isNotEmpty())) {
                     return direct
                 }
@@ -110,7 +110,7 @@ class WeiboParser(
             val mobileResult = runCatching {
                 val resp = network.getStringFast(mobileUrl, settings, mobileHeaders)
                 if (resp.isSuccessful && resp.body.trimStart().startsWith("{")) {
-                    val direct = parseMobileStatusJson(resp.body, sourceUrl, resolvedUrl, statusId)
+                    val direct = parseMobileStatusJson(resp.body, sourceUrl, resolvedUrl, statusId, settings.preferNoWatermark)
                     if (direct != null && (direct.streams.isNotEmpty() || direct.images.isNotEmpty())) {
                         direct
                     } else {
@@ -170,7 +170,7 @@ class WeiboParser(
         return runCatching {
             val resp = network.post(apiUrl, formBody, settings, headers)
             if (resp.isSuccessful && resp.body.trimStart().startsWith("{")) {
-                parseComponentPlayInfo(resp.body, sourceUrl, resolvedUrl, oid)
+                parseComponentPlayInfo(resp.body, sourceUrl, resolvedUrl, oid, settings.preferNoWatermark)
             } else {
                 null
             }
@@ -221,7 +221,8 @@ class WeiboParser(
             rawJson: String,
             sourceUrl: String,
             resolvedUrl: String,
-            oid: String
+            oid: String,
+            preferNoWatermark: Boolean = true
         ): ParsedMedia? {
             val root = runCatching { json.parseToJsonElement(rawJson).asObj() }.getOrNull() ?: return null
             val playInfo = root["data"].asObj()?.get("Component_Play_Playinfo").asObj() ?: return null
@@ -229,7 +230,10 @@ class WeiboParser(
             val title = playInfo["title"].asStr()?.trim().orEmpty()
             val author = playInfo["author"].asStr() ?: "微博用户"
             val avatar = playInfo["avatar"].asStr()?.let { normalizeWeiboUrl(it) }
-            val cover = playInfo["cover_image"].asStr()?.let { normalizeWeiboUrl(it) }
+            val cover = playInfo["cover_image"].asStr()?.let {
+                val norm = normalizeWeiboUrl(it)
+                if (preferNoWatermark) WatermarkSanitizer.sanitizeImageUrl(Platform.WEIBO, norm) else norm
+            }
             val durationSec = playInfo["duration"].asDouble()
                 ?: playInfo["duration"].asStr()?.toDoubleOrNull()
                 ?: 0.0
@@ -282,23 +286,25 @@ class WeiboParser(
             rawJson: String,
             sourceUrl: String,
             resolvedUrl: String,
-            statusId: String
+            statusId: String,
+            preferNoWatermark: Boolean = true
         ): ParsedMedia? {
             val root = runCatching { json.parseToJsonElement(rawJson).asObj() }.getOrNull() ?: return null
             val outer = root["data"].asObj() ?: root
-            val parsedOuter = extractMediaFromStatusObj(outer, sourceUrl, resolvedUrl, statusId)
+            val parsedOuter = extractMediaFromStatusObj(outer, sourceUrl, resolvedUrl, statusId, preferNoWatermark)
             if (parsedOuter != null) return parsedOuter
 
             // Repost fallback: extract media from retweeted_status if outer tweet has none
             val retweet = outer["retweeted_status"].asObj() ?: return null
-            return extractMediaFromStatusObj(retweet, sourceUrl, resolvedUrl, statusId)
+            return extractMediaFromStatusObj(retweet, sourceUrl, resolvedUrl, statusId, preferNoWatermark)
         }
 
         private fun extractMediaFromStatusObj(
             data: JsonObject,
             sourceUrl: String,
             resolvedUrl: String,
-            statusId: String
+            statusId: String,
+            preferNoWatermark: Boolean
         ): ParsedMedia? {
             val rawText = data["text_raw"].asStr() ?: data["text"].asStr().orEmpty()
             val cleanText = rawText.replace(Regex("<[^>]+>"), "").trim()
@@ -321,7 +327,10 @@ class WeiboParser(
             val urlsMap = pageInfo?.get("urls").asObj()
             coverUrl = pageInfo?.get("page_pic")?.let { elem ->
                 elem.asObj()?.get("url").asStr() ?: elem.asStr()
-            }?.let { normalizeWeiboUrl(it) }
+            }?.let {
+                val norm = normalizeWeiboUrl(it)
+                if (preferNoWatermark) WatermarkSanitizer.sanitizeImageUrl(Platform.WEIBO, norm) else norm
+            }
 
             val dur = mediaInfo?.get("duration").asDouble()
                 ?: mediaInfo?.get("duration").asStr()?.toDoubleOrNull()
@@ -407,7 +416,10 @@ class WeiboParser(
                     val picUrl = bestPic?.get("url").asStr()
                     val liveVideoUrl = entry["video"].asStr()?.takeIf { it.isNotBlank() }?.let { normalizeWeiboUrl(it) }
                     if (!picUrl.isNullOrBlank()) {
-                        val norm = normalizeWeiboUrl(picUrl)
+                        val baseNorm = normalizeWeiboUrl(picUrl)
+                        val norm = if (preferNoWatermark) {
+                            WatermarkSanitizer.sanitizeImageUrl(Platform.WEIBO, baseNorm)
+                        } else baseNorm
                         if (coverUrl == null) coverUrl = norm
                         images.add(
                             ImageItem(
@@ -442,7 +454,10 @@ class WeiboParser(
                     val largeObj = obj["large"].asObj()
                     val largeUrl = largeObj?.get("url").asStr() ?: obj["url"].asStr()
                     if (!largeUrl.isNullOrBlank()) {
-                        val norm = normalizeWeiboUrl(largeUrl)
+                        val baseNorm = normalizeWeiboUrl(largeUrl)
+                        val norm = if (preferNoWatermark) {
+                            WatermarkSanitizer.sanitizeImageUrl(Platform.WEIBO, baseNorm)
+                        } else baseNorm
                         if (coverUrl == null) coverUrl = norm
                         images.add(ImageItem(url = norm, headers = streamHeaders))
                     }

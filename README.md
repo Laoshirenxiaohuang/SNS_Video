@@ -7,16 +7,17 @@ UI/UX 设计参考开源项目 **Seal**（Material 3 圆角卡片、多套主题
 
 | 平台 | 支持类型 | 说明 |
 | --- | --- | --- |
-| X / Twitter | 视频、真 GIF 动图、多图 | `api.fxtwitter.com` + `api.vxtwitter.com` + Syndication 三重策略（免登录）；支持将 X 动态 MP4 转为真 GIF 动图保存；国内网络可在设置中配置 HTTP/SOCKS5 代理 |
-| 抖音 (Douyin) | 无水印视频、图集、实况照片、仅音频 | 免 Cookie `api.amemv.com` + `aweme.snssdk.com` 原画 1080P 直链 + `api.bugpk.com` 公益 API 兜底 |
-| 快手 (Kuaishou) | 无水印视频、图集、音频 | 分享页 `INIT_STATE` + 移动端 REST + `api.bugpk.com/api/kuaishou` 公益 API 兜底 |
-| 微博 (Weibo) | 多画质视频、图集、实况照片 | 自动 `genvisitor2` 访客 Cookie + `ajax/statuses/show` + 失效自动重签 + `api.bugpk.com/api/weibo` 公益 API 兜底 |
-| B站 (Bilibili) | 视频直链 | 自动 `finger/spi` 游客凭证 + `api.bugpk.com/api/bilibili` 公益 API 兜底 |
-| 小红书 (Xiaohongshu) | 无水印视频、图集、实况照片 | `window.__INITIAL_STATE__` + 3-UA 重试 + `api.bugpk.com/api/xhsjx` 公益 API 兜底 |
+| X / Twitter | 视频、真 GIF 动图、原图 | `api.fxtwitter.com` + `api.vxtwitter.com` + Syndication 三重策略（免登录）；图片强制 `name=orig` 原图；支持将 X 动态 MP4 转为真 GIF 动图保存；国内网络可在设置中配置 HTTP/SOCKS5 代理 |
+| 抖音 (Douyin) | 无水印视频、图集、实况照片、仅音频 | 免 Cookie `api.amemv.com` + `aweme.snssdk.com` 原画 1080P 直链 + 过滤 `playwm`/`logo_type`/`tplv-dy-water` + `api.bugpk.com` 公益 API 兜底 |
+| 快手 (Kuaishou) | 无水印视频、图集、音频 | 分享页 `INIT_STATE` + 移动端 REST + `watermark=0` 归一化 + `api.bugpk.com/api/kuaishou` 公益 API 兜底 |
+| 微博 (Weibo) | 多画质视频、无水印原图、实况照片 | 自动 `genvisitor2` 访客 Cookie + `ajax/statuses/show` + 图片自动重写为 `/oslarge/` 无角标原图（旧图 404/403 自动回退 `/large/`） |
+| B站 (Bilibili) | 视频直链、动态/专栏原图 | 自动 `finger/spi` 游客凭证；支持 `BV`/`av` 视频与 `opus`/`t.bilibili.com` 图文动态并自动去除 `@...` 压缩后缀 |
+| 小红书 (Xiaohongshu) | 无水印视频、原图、实况照片 | `window.__INITIAL_STATE__` + 3-UA 重试 + 优先提取上传者原始 `originVideoKey` 视频流 + 全格式 `traceId` 去水印原图 |
 | 通用/扩展 | GET `{url}` 模板 / Cobalt API v10 | 可在设置中填入自建接口作为备用解析源 |
 
 ## 主要功能
 
+- **全平台统一无水印净化管线**：无论是原生解析还是公益/自定义 API 兜底，所有视频、图集、实况与封面出口均统一经过 `WatermarkSanitizer` 清洗（注：仅去除平台/CDN 动态水印，不处理创作者硬编码进画面的文字/Logo）
 - 系统分享直达（在任意平台点击「分享」-> 选择 **SNS Video** 自动解析）
 - 剪贴板链接自动检测与横幅一键解析
 - 实况照片合成：自动合成 Google Motion Photo 双标 `MVIMG_*.jpg`，兼容小米/OPPO/vivo/三星/荣耀相册，并可选同时另存独立 MP4

@@ -6,7 +6,12 @@ import com.snsvideo.app.model.Platform
 import com.snsvideo.app.network.GuestSessionManager
 import com.snsvideo.app.network.NetworkClientProvider
 import com.snsvideo.app.parser.VideoParseEngine
+import com.snsvideo.app.parser.WatermarkSanitizer
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -68,7 +73,60 @@ class LiveDomesticPlatformsIntegrationTest {
         assertEquals(Platform.DOUYIN, media.platform)
         assertTrue("Douyin streams must not be empty", media.streams.isNotEmpty())
         val videoStream = media.streams.first { !it.isAudioOnly }
+        assertTrue("Douyin stream must not contain /playwm/", !videoStream.url.contains("/playwm/"))
+        assertTrue("Douyin stream must not contain watermark=1", !videoStream.url.contains("watermark=1"))
+        assertTrue("Douyin stream must not contain logo_type=", !videoStream.url.contains("logo_type="))
         assertDownloadable(network, settings, videoStream.url, videoStream.headers, "video/")
+    }
+
+    @Test
+    fun liveWeiboOslargeImageDownloadsWatermarkFree() = runBlocking {
+        checkLiveEnabled()
+        val network = NetworkClientProvider()
+        val guest = GuestSessionManager(network)
+        val settings = AppSettings(enablePublicApiFallback = false)
+
+        val cookie = guest.getOrFetchGuestCookie(Platform.WEIBO, settings, forceRefresh = true)
+        assertTrue("Weibo genvisitor2 guest cookie required", cookie?.contains("SUB=") == true)
+
+        val headers = mapOf(
+            "User-Agent" to NetworkClientProvider.DESKTOP_CHROME_UA,
+            "Referer" to "https://weibo.com/",
+            "X-Requested-With" to "XMLHttpRequest",
+            "Cookie" to cookie!!
+        )
+        val feedResp = network.getString(
+            url = "https://weibo.com/ajax/feed/hottimeline?since_id=0&refresh=0&group_id=102803&containerid=102803&extparam=discover%7Cnew_feed&max_id=0&count=15",
+            settings = settings,
+            headers = headers
+        )
+        assertEquals(200, feedResp.code)
+        val json = Json { ignoreUnknownKeys = true }
+        val statuses = json.parseToJsonElement(feedResp.body).jsonObject["statuses"]?.jsonArray
+        assertTrue("Weibo hottimeline statuses must not be empty", !statuses.isNullOrEmpty())
+
+        var rawLargeUrl: String? = null
+        for (elem in statuses!!) {
+            val status = elem.jsonObject
+            val picInfos = status["pic_infos"]?.jsonObject ?: continue
+            val firstEntry = picInfos.values.firstOrNull()?.jsonObject ?: continue
+            val candidate = firstEntry["largest"]?.jsonObject?.get("url")?.jsonPrimitive?.content
+            if (!candidate.isNullOrBlank()) {
+                rawLargeUrl = candidate
+                break
+            }
+        }
+        assertTrue("Expected at least one image post in Weibo hottimeline", !rawLargeUrl.isNullOrBlank())
+        val oslargeUrl = WatermarkSanitizer.sanitizeImageUrl(Platform.WEIBO, rawLargeUrl!!)
+        println("LIVE_WEIBO_WATERMARK_FREE: raw=$rawLargeUrl -> clean=$oslargeUrl")
+        assertTrue("Expected /oslarge/ rewrite, got $oslargeUrl", oslargeUrl.contains("/oslarge/"))
+        assertDownloadable(
+            network,
+            settings,
+            oslargeUrl,
+            mapOf("User-Agent" to NetworkClientProvider.DESKTOP_CHROME_UA, "Referer" to "https://weibo.com/"),
+            "image/"
+        )
     }
 
     @Test

@@ -21,6 +21,7 @@ import com.snsvideo.app.model.ParsedMedia
 import com.snsvideo.app.model.VideoStream
 import com.snsvideo.app.model.sanitizeFileName
 import com.snsvideo.app.network.NetworkClientProvider
+import com.snsvideo.app.parser.WatermarkSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -545,11 +546,7 @@ class VideoDownloader(
         val ext = guessExtension(task.targetUrl, task.mimeType)
         val fileName = "${sanitizeFileName(task.title)}_${System.currentTimeMillis() % 100000}.$ext"
 
-        val requestBuilder = Request.Builder().url(task.targetUrl).get()
-        task.headers.forEach { (k, v) -> if (v.isNotBlank()) requestBuilder.header(k, v) }
-
-        val client = network.downloadClient(settings)
-        client.newCall(requestBuilder.build()).execute().use { response ->
+        executeWithWeiboFallback(task.targetUrl, task.headers, settings).use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("服务器返回错误 (HTTP ${response.code})")
             }
@@ -690,6 +687,27 @@ class VideoDownloader(
         val mimeType: String = "video/mp4"
     )
 
+    private fun executeWithWeiboFallback(
+        url: String,
+        headers: Map<String, String>,
+        settings: AppSettings
+    ): okhttp3.Response {
+        val client = network.downloadClient(settings)
+        val reqBuilder = Request.Builder().url(url).get()
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        val response = client.newCall(reqBuilder.build()).execute()
+        if (!response.isSuccessful && (response.code == 404 || response.code == 403)) {
+            val fallbackUrl = WatermarkSanitizer.weiboOslargeFallbackUrl(url)
+            if (fallbackUrl != null) {
+                response.close()
+                val fbBuilder = Request.Builder().url(fallbackUrl).get()
+                headers.forEach { (k, v) -> if (v.isNotBlank()) fbBuilder.header(k, v) }
+                return client.newCall(fbBuilder.build()).execute()
+            }
+        }
+        return response
+    }
+
     private suspend fun saveUrlDirectly(
         url: String,
         headers: Map<String, String>,
@@ -697,9 +715,7 @@ class VideoDownloader(
         baseName: String,
         fallbackMime: String
     ): SavedResult {
-        val reqBuilder = Request.Builder().url(url).get()
-        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
-        network.downloadClient(settings).newCall(reqBuilder.build()).execute().use { response ->
+        executeWithWeiboFallback(url, headers, settings).use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("下载失败 (HTTP ${response.code})")
             }
@@ -731,9 +747,7 @@ class VideoDownloader(
         headers: Map<String, String>,
         settings: AppSettings
     ): ByteArray {
-        val reqBuilder = Request.Builder().url(url).get()
-        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
-        network.downloadClient(settings).newCall(reqBuilder.build()).execute().use { resp ->
+        executeWithWeiboFallback(url, headers, settings).use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("下载失败 (HTTP ${resp.code})")
             return resp.body?.bytes() ?: throw IllegalStateException("响应体为空")
         }

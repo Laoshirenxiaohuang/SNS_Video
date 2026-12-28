@@ -236,7 +236,7 @@ class KuaishouParser(
                 val reps = setElem.asObj()?.get("representation").asArr() ?: return@forEach
                 reps.forEachIndexed { idx, repElem ->
                     val rep = repElem.asObj() ?: return@forEachIndexed
-                    val url = rep["url"].asStr().orEmpty()
+                    val url = WatermarkSanitizer.sanitizeVideoUrl(Platform.KUAISHOU, rep["url"].asStr().orEmpty())
                     if (url.isBlank()) return@forEachIndexed
                     val qualityLabel = rep["qualityLabel"].asStr()
                         ?: rep["qualityType"].asStr()
@@ -267,7 +267,7 @@ class KuaishouParser(
 
             // mainMvUrls fallback
             photo["mainMvUrls"].asArr()?.forEachIndexed { idx, elem ->
-                val url = elem.asObj()?.get("url").asStr().orEmpty()
+                val url = WatermarkSanitizer.sanitizeVideoUrl(Platform.KUAISHOU, elem.asObj()?.get("url").asStr().orEmpty())
                 if (url.isNotBlank() && streams.none { it.url == url }) {
                     streams.add(
                         VideoStream(
@@ -283,8 +283,9 @@ class KuaishouParser(
             }
 
             // Single photoUrl or sibling mp4Url fallback
-            val directPhotoUrl = photo["photoUrl"].asStr()
-                ?: container?.get("mp4Url").asStr()
+            val directPhotoUrl = (photo["photoUrl"].asStr()
+                ?: container?.get("mp4Url").asStr())
+                ?.let { WatermarkSanitizer.sanitizeVideoUrl(Platform.KUAISHOU, it) }
             if (!directPhotoUrl.isNullOrBlank() && streams.none { it.url == directPhotoUrl }) {
                 streams.add(
                     VideoStream(
@@ -309,7 +310,10 @@ class KuaishouParser(
                 atlas["list"].asArr()?.forEachIndexed { idx, elem ->
                     val path = elem.asStr().orEmpty()
                     if (path.isNotBlank()) {
-                        val imgUrl = normalizeCdnPath(cdnHost, path, "p4.a.yximgs.com")
+                        val imgUrl = WatermarkSanitizer.sanitizeImageUrl(
+                            Platform.KUAISHOU,
+                            normalizeCdnPath(cdnHost, path, "p4.a.yximgs.com")
+                        )
                         val sizeObj = sizes?.getOrNull(idx).asObj()
                         images.add(
                             ImageItem(

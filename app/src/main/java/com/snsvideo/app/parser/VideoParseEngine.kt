@@ -69,7 +69,7 @@ class VideoParseEngine(
             }.getOrNull()
             if (publicResult != null) {
                 onProgress(ParseStep("已通过内置公益 API 完成解析", 1f))
-                return publicResult
+                return WatermarkSanitizer.sanitizeMedia(publicResult, settings.preferNoWatermark)
             }
         }
 
@@ -85,7 +85,7 @@ class VideoParseEngine(
                     onProgress = onProgress
                 )
                 onProgress(ParseStep("解析完成", 1f))
-                return result
+                return WatermarkSanitizer.sanitizeMedia(result, settings.preferNoWatermark)
             } catch (e: Throwable) {
                 nativeError = e
             }
@@ -98,7 +98,7 @@ class VideoParseEngine(
             }.getOrNull()
             if (publicResult != null) {
                 onProgress(ParseStep("已通过内置公益 API 完成解析", 1f))
-                return publicResult
+                return WatermarkSanitizer.sanitizeMedia(publicResult, settings.preferNoWatermark)
             }
         }
 
@@ -114,7 +114,7 @@ class VideoParseEngine(
                     onProgress = onProgress
                 )
                 onProgress(ParseStep("已通过备用接口完成解析", 1f))
-                return fallback
+                return WatermarkSanitizer.sanitizeMedia(fallback, settings.preferNoWatermark)
             } catch (fallbackErr: Throwable) {
                 throw mapFriendlyException(nativeError ?: fallbackErr, detectedPlatform, settings)
             }

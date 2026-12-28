@@ -151,10 +151,19 @@ class DomesticRegressionTest {
         assertNotNull(media)
         assertEquals(MediaType.IMAGE_GALLERY, media!!.mediaType)
         assertEquals(2, media.images.size)
-        // Must respect pic_ids order [p1, p2]
-        assertEquals("https://wx1.sinaimg.cn/large/p1.jpg", media.images[0].url)
-        assertEquals("https://wx2.sinaimg.cn/large/p2.jpg", media.images[1].url)
+        // Must respect pic_ids order [p1, p2] and rewrite /large/ -> /oslarge/ for watermark-free Weibo images
+        assertEquals("https://wx1.sinaimg.cn/oslarge/p1.jpg", media.images[0].url)
+        assertEquals("https://wx2.sinaimg.cn/oslarge/p2.jpg", media.images[1].url)
         assertTrue(media.streams.any { it.label.startsWith("实况视频") })
+
+        val rawWithWatermark = WeiboParser.parseMobileStatusJson(
+            ajaxJson,
+            "https://weibo.com/123456/Oabc12345",
+            "https://weibo.com/123456/Oabc12345",
+            "Oabc12345",
+            preferNoWatermark = false
+        )
+        assertEquals("https://wx1.sinaimg.cn/large/p1.jpg", rawWithWatermark!!.images[0].url)
     }
 
     @Test

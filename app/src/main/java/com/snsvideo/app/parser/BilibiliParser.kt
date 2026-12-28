@@ -1,6 +1,7 @@
 package com.snsvideo.app.parser
 
 import com.snsvideo.app.model.AppSettings
+import com.snsvideo.app.model.ImageItem
 import com.snsvideo.app.model.MediaType
 import com.snsvideo.app.model.ParseException
 import com.snsvideo.app.model.ParseStep
@@ -29,7 +30,7 @@ class BilibiliParser(
         settings: AppSettings,
         onProgress: (ParseStep) -> Unit
     ): ParsedMedia {
-        val bvid = extractBvid(resolvedUrl)
+        var bvid = extractBvid(resolvedUrl)
             ?: visitedUrls.firstNotNullOfOrNull { extractBvid(it) }
             ?: extractBvid(sourceUrl)
         val aid = if (bvid == null) {
@@ -37,11 +38,16 @@ class BilibiliParser(
                 ?: visitedUrls.firstNotNullOfOrNull { extractAid(it) }
                 ?: extractAid(sourceUrl)
         } else null
+        val dynamicId = if (bvid == null && aid == null) {
+            extractDynamicId(resolvedUrl)
+                ?: visitedUrls.firstNotNullOfOrNull { extractDynamicId(it) }
+                ?: extractDynamicId(sourceUrl)
+        } else null
 
-        if (bvid == null && aid == null) {
+        if (bvid == null && aid == null && dynamicId == null) {
             throw ParseException(
-                message = "未在链接中识别到 B站 BV 号或 AV 号",
-                hint = "请粘贴包含 BV...、av... 或 b23.tv 的视频链接",
+                message = "未在链接中识别到 B站 BV 号、AV 号或动态 ID",
+                hint = "请粘贴包含 BV...、av...、b23.tv、opus/... 或 t.bilibili.com/... 的链接",
                 platform = Platform.BILIBILI
             )
         }
@@ -63,6 +69,35 @@ class BilibiliParser(
             put("Accept", "application/json, text/plain, */*")
             put("Accept-Language", "zh-CN,zh;q=0.9")
             mergedCookie?.let { put("Cookie", it) }
+        }
+
+        // Dynamic / Opus gallery support (and archive video dynamic forwarding)
+        if (bvid == null && aid == null && dynamicId != null) {
+            onProgress(ParseStep("正在获取 B站 动态图文…", 0.45f))
+            val dynResp = network.getString(
+                "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail?id=$dynamicId",
+                settings,
+                headers
+            )
+            if (dynResp.isSuccessful && dynResp.body.isNotBlank()) {
+                val dynMedia = parseDynamicDetailJson(dynResp.body, sourceUrl, resolvedUrl, dynamicId, headers)
+                if (dynMedia != null) return dynMedia
+                val wrappedBvid = extractArchiveBvidFromDynamic(dynResp.body)
+                if (!wrappedBvid.isNullOrBlank()) {
+                    bvid = wrappedBvid
+                } else {
+                    throw ParseException(
+                        message = "未在该 B站 动态中找到可下载的原图或视频",
+                        platform = Platform.BILIBILI
+                    )
+                }
+            } else {
+                throw ParseException(
+                    message = "获取 B站 动态详情失败 (HTTP ${dynResp.code})",
+                    hint = "可点击下方按钮自动刷新游客 Cookie 或网页登录获取 Cookie。",
+                    platform = Platform.BILIBILI
+                )
+            }
         }
 
         onProgress(ParseStep("正在获取 B站 视频信息…", 0.45f))
@@ -144,11 +179,98 @@ class BilibiliParser(
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
         private val bvidRegex = Regex("""(BV[0-9A-Za-z]{10})""")
         private val aidRegex = Regex("""/av(\d+)""")
+        private val dynamicIdRegex = Regex("""(?:t\.bilibili\.com/|/(?:opus|dynamic)/)(\d+)""")
         private val pageRegex = Regex("""[?&]p=(\d+)""")
 
         fun extractBvid(url: String): String? = bvidRegex.find(url)?.groupValues?.getOrNull(1)
         fun extractAid(url: String): String? = aidRegex.find(url)?.groupValues?.getOrNull(1)
+        fun extractDynamicId(url: String): String? = dynamicIdRegex.find(url)?.groupValues?.getOrNull(1)
         fun extractPageNumber(url: String): Int? = pageRegex.find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+        fun extractArchiveBvidFromDynamic(rawJson: String): String? {
+            val root = runCatching { json.parseToJsonElement(rawJson).asObj() }.getOrNull() ?: return null
+            if (root["code"].asInt() != 0) return null
+            return root["data"].asObj()
+                ?.get("item").asObj()
+                ?.get("modules").asObj()
+                ?.get("module_dynamic").asObj()
+                ?.get("major").asObj()
+                ?.get("archive").asObj()
+                ?.get("bvid").asStr()
+                ?.takeIf { it.isNotBlank() }
+        }
+
+        fun parseDynamicDetailJson(
+            rawJson: String,
+            sourceUrl: String,
+            resolvedUrl: String,
+            dynamicId: String,
+            headers: Map<String, String> = mapOf("Referer" to "https://www.bilibili.com/")
+        ): ParsedMedia? {
+            val root = runCatching { json.parseToJsonElement(rawJson).asObj() }.getOrNull() ?: return null
+            if (root["code"].asInt() != 0) return null
+            val item = root["data"].asObj()?.get("item").asObj() ?: return null
+            val modules = item["modules"].asObj() ?: return null
+            val authorObj = modules["module_author"].asObj()
+            val author = authorObj?.get("name").asStr() ?: "UP主"
+            val avatar = authorObj?.get("face").asStr()?.let {
+                WatermarkSanitizer.sanitizeImageUrl(Platform.BILIBILI, it)
+            }
+
+            val dynamicMod = modules["module_dynamic"].asObj()
+            val major = dynamicMod?.get("major").asObj()
+            val opus = major?.get("opus").asObj()
+            val draw = major?.get("draw").asObj()
+
+            val images = mutableListOf<ImageItem>()
+            opus?.get("pics").asArr()?.forEach { elem ->
+                val obj = elem.asObj() ?: return@forEach
+                val rawUrl = obj["url"].asStr()?.takeIf { it.isNotBlank() } ?: return@forEach
+                images.add(
+                    ImageItem(
+                        url = WatermarkSanitizer.sanitizeImageUrl(Platform.BILIBILI, rawUrl),
+                        width = obj["width"].asInt() ?: 0,
+                        height = obj["height"].asInt() ?: 0,
+                        headers = headers
+                    )
+                )
+            }
+            if (images.isEmpty()) {
+                draw?.get("items").asArr()?.forEach { elem ->
+                    val obj = elem.asObj() ?: return@forEach
+                    val rawUrl = obj["src"].asStr()?.takeIf { it.isNotBlank() } ?: return@forEach
+                    images.add(
+                        ImageItem(
+                            url = WatermarkSanitizer.sanitizeImageUrl(Platform.BILIBILI, rawUrl),
+                            width = obj["width"].asInt() ?: 0,
+                            height = obj["height"].asInt() ?: 0,
+                            headers = headers
+                        )
+                    )
+                }
+            }
+
+            if (images.isEmpty()) return null
+
+            val title = opus?.get("title").asStr()?.trim()?.takeIf { it.isNotBlank() }
+                ?: opus?.get("summary").asObj()?.get("text").asStr()?.trim()?.takeIf { it.isNotBlank() }
+                ?: dynamicMod?.get("desc").asObj()?.get("text").asStr()?.trim()?.takeIf { it.isNotBlank() }
+                ?: "B站动态_${author}_$dynamicId"
+
+            return ParsedMedia(
+                id = "bili_dyn_$dynamicId",
+                platform = Platform.BILIBILI,
+                sourceUrl = sourceUrl,
+                resolvedUrl = resolvedUrl,
+                title = title,
+                author = author,
+                authorAvatar = avatar,
+                coverUrl = images.firstOrNull()?.url,
+                coverHeaders = headers,
+                mediaType = MediaType.IMAGE_GALLERY,
+                images = images
+            )
+        }
 
         fun parseViewJson(rawJson: String): BiliMeta? {
             val root = runCatching { json.parseToJsonElement(rawJson).asObj() }.getOrNull() ?: return null
@@ -160,7 +282,9 @@ class BilibiliParser(
             val owner = data["owner"].asObj()
             val author = owner?.get("name").asStr() ?: "UP主"
             val avatar = owner?.get("face").asStr()
-            val cover = data["pic"].asStr()?.replaceFirst("http://", "https://")
+            val cover = data["pic"].asStr()?.let {
+                WatermarkSanitizer.sanitizeImageUrl(Platform.BILIBILI, it)
+            }
             val durationSec = data["duration"].asLong() ?: 0L
             val pages = data["pages"].asArr()?.mapNotNull { elem ->
                 val p = elem.asObj() ?: return@mapNotNull null

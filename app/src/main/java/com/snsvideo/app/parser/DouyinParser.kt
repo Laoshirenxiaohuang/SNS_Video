@@ -172,9 +172,18 @@ class DouyinParser(
         }
 
         fun removeWatermark(url: String): String {
-            return url
-                .replace("/playwm/", "/play/")
-                .replace("watermark=1", "watermark=0")
+            return WatermarkSanitizer.sanitizeVideoUrl(Platform.DOUYIN, url)
+        }
+
+        internal fun pickBestVideoUrl(urlList: JsonArray?, preferNoWatermark: Boolean): String? {
+            val urls = urlList?.mapNotNull { it.asStr() }?.filter { it.isNotBlank() }.orEmpty()
+            if (urls.isEmpty()) return null
+            val chosen = if (preferNoWatermark) {
+                urls.firstOrNull { !WatermarkSanitizer.isLikelyWatermarkedDouyinUrl(it) } ?: urls.first()
+            } else {
+                urls.first()
+            }
+            return if (preferNoWatermark) removeWatermark(chosen) else chosen
         }
 
         fun parseShareHtml(
@@ -253,11 +262,21 @@ class DouyinParser(
             return null
         }
 
-        private fun pickBestImageUrl(urlList: JsonArray?): String? {
+        internal fun pickBestImageUrl(urlList: JsonArray?, preferNoWatermark: Boolean = true): String? {
             val urls = urlList?.mapNotNull { it.asStr() }?.filter { it.isNotBlank() }.orEmpty()
             if (urls.isEmpty()) return null
-            return urls.firstOrNull { !it.contains(".webp", ignoreCase = true) }
-                ?: urls.lastOrNull()
+            val pool = if (preferNoWatermark) {
+                urls.filterNot { WatermarkSanitizer.isLikelyWatermarkedDouyinUrl(it) }.ifEmpty { urls }
+            } else {
+                urls
+            }
+            val chosen = pool.firstOrNull { it.contains("~noop", ignoreCase = true) }
+                ?: pool.firstOrNull {
+                    !it.contains(".webp", ignoreCase = true) && !it.contains(".heic", ignoreCase = true)
+                }
+                ?: pool.lastOrNull()
+                ?: return null
+            return if (preferNoWatermark) WatermarkSanitizer.sanitizeImageUrl(Platform.DOUYIN, chosen) else chosen
         }
 
         private fun buildMediaFromItem(
@@ -284,12 +303,12 @@ class DouyinParser(
             val rawImageArr = item["images"].asArr() ?: item["image_infos"].asArr()
             rawImageArr?.forEachIndexed { idx, elem ->
                 val obj = elem.asObj() ?: return@forEachIndexed
-                val bestUrl = pickBestImageUrl(obj["url_list"].asArr())
-                    ?: pickBestImageUrl(obj["label_large"].asObj()?.get("url_list").asArr())
-                val liveUrl = obj["video"].asObj()?.get("play_addr").asObj()
-                    ?.get("url_list").asArr()?.firstOrNull().asStr()
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { if (preferNoWatermark) removeWatermark(it) else it }
+                val bestUrl = pickBestImageUrl(obj["url_list"].asArr(), preferNoWatermark)
+                    ?: pickBestImageUrl(obj["label_large"].asObj()?.get("url_list").asArr(), preferNoWatermark)
+                val liveUrl = pickBestVideoUrl(
+                    obj["video"].asObj()?.get("play_addr").asObj()?.get("url_list").asArr(),
+                    preferNoWatermark
+                )
                 if (!bestUrl.isNullOrBlank()) {
                     images.add(
                         ImageItem(
@@ -319,11 +338,14 @@ class DouyinParser(
             // Video streams
             val streams = mutableListOf<VideoStream>()
             val videoObj = item["video"].asObj()
-            val coverUrl = videoObj?.get("cover").asObj()
+            val rawCoverUrl = videoObj?.get("cover").asObj()
                 ?.get("url_list").asArr()?.firstOrNull().asStr()
                 ?: videoObj?.get("origin_cover").asObj()
                     ?.get("url_list").asArr()?.firstOrNull().asStr()
                 ?: images.firstOrNull()?.url
+            val coverUrl = rawCoverUrl?.let {
+                if (preferNoWatermark) WatermarkSanitizer.sanitizeImageUrl(Platform.DOUYIN, it) else it
+            }
 
             val durationRaw = videoObj?.get("duration").asLong() ?: 0L
             val durationMs = if (durationRaw in 1..1000) durationRaw * 1000L else durationRaw
@@ -338,9 +360,8 @@ class DouyinParser(
             videoObj?.get("bit_rate").asArr()?.forEachIndexed { idx, elem ->
                 val brObj = elem.asObj() ?: return@forEachIndexed
                 val playAddr = brObj["play_addr"].asObj() ?: return@forEachIndexed
-                val rawUrl = playAddr["url_list"].asArr()?.firstOrNull().asStr()
+                val finalUrl = pickBestVideoUrl(playAddr["url_list"].asArr(), preferNoWatermark)
                     ?: return@forEachIndexed
-                val finalUrl = if (preferNoWatermark) removeWatermark(rawUrl) else rawUrl
                 val bitrate = brObj["bit_rate"].asLong() ?: 0L
                 val w = playAddr["width"].asInt() ?: defaultWidth
                 val h = playAddr["height"].asInt() ?: defaultHeight
@@ -370,15 +391,14 @@ class DouyinParser(
             }
 
             // Primary play_addr stream
-            val primaryRawUrl = playAddrUrls?.firstOrNull().asStr()
-            if (!primaryRawUrl.isNullOrBlank() && images.isEmpty()) {
-                val cleanUrl = if (preferNoWatermark) removeWatermark(primaryRawUrl) else primaryRawUrl
+            val cleanPrimaryUrl = pickBestVideoUrl(playAddrUrls, preferNoWatermark)
+            if (!cleanPrimaryUrl.isNullOrBlank() && images.isEmpty()) {
                 streams.add(
                     0,
                     VideoStream(
                         id = "dy_main",
                         label = if (preferNoWatermark) "原画无水印" else "默认视频",
-                        url = cleanUrl,
+                        url = cleanPrimaryUrl,
                         quality = if (defaultHeight > 0) "${defaultHeight}p" else "原画",
                         width = defaultWidth,
                         height = defaultHeight,

@@ -101,10 +101,6 @@ class XiaohongshuParser(
         private val noteIdRegex = Regex("""/(?:discovery/item|explore|item|notes?)/([0-9a-zA-Z]+)""")
         private val xsecTokenQueryRegex = Regex("""[?&]xsec_token=([^&]+)""")
         private val xsecTokenJsonRegex = Regex(""""xsec_token"\s*:\s*"([^"]+)"""")
-        private val ossSgRegex = Regex("""/oss-sg/([a-zA-Z0-9_]+)/([a-zA-Z0-9]+)!""")
-        private val dirBangRegex = Regex("""/([a-zA-Z0-9_]+)/([a-zA-Z0-9]+)!""")
-        private val knownDirRegex = Regex("""(notes_pre_post|spectrum|notes_uhdr)/([a-zA-Z0-9]+)""")
-        private val singleBangRegex = Regex("""/([a-zA-Z0-9]+)!""")
 
         fun extractNoteId(url: String): String? = noteIdRegex.find(url)?.groupValues?.getOrNull(1)
 
@@ -117,28 +113,8 @@ class XiaohongshuParser(
         /**
          * Strips Xiaohongshu watermark/resize suffixes (`!...`) and returns a clean high-res URL.
          */
-        fun cleanXhsImageUrl(rawUrl: String): String {
-            val url = rawUrl.trim().replaceFirst("http://", "https://")
-            if (url.isBlank()) return ""
-            ossSgRegex.find(url)?.let { m ->
-                val dir = m.groupValues[1]
-                if (!dir.matches(Regex("^[a-f0-9]{32}$")) && dir.toLongOrNull() == null) {
-                    return "https://sns-img-hw.xhscdn.com/oss-sg/$dir/${m.groupValues[2]}?imageView2/2/w/0/format/jpg"
-                }
-            }
-            dirBangRegex.find(url)?.let { m ->
-                val dir = m.groupValues[1]
-                if (!dir.matches(Regex("^[a-f0-9]{32}$")) && dir.toLongOrNull() == null) {
-                    return "https://sns-img-hw.xhscdn.com/$dir/${m.groupValues[2]}?imageView2/2/w/0/format/jpg"
-                }
-            }
-            knownDirRegex.find(url)?.let { m ->
-                return "https://sns-img-hw.xhscdn.com/${m.groupValues[1]}/${m.groupValues[2]}?imageView2/2/w/0/format/jpg"
-            }
-            singleBangRegex.find(url)?.let { m ->
-                return "https://ci.xiaohongshu.com/${m.groupValues[1]}?imageView2/2/w/0/format/jpg"
-            }
-            return url
+        fun cleanXhsImageUrl(rawUrl: String, traceId: String? = null): String {
+            return WatermarkSanitizer.cleanXhsImageUrl(rawUrl, traceId)
         }
 
         fun parseNoteHtml(
@@ -223,22 +199,9 @@ class XiaohongshuParser(
                 }
             }
 
-            if (streams.isEmpty()) {
-                val originKey = videoObj?.get("consumer").asObj()
-                    ?.get("originVideoKey").asStr()
-                if (!originKey.isNullOrBlank()) {
-                    streams.add(
-                        VideoStream(
-                            id = "xhs_origin",
-                            label = "原画无水印",
-                            url = "https://sns-video-bd.xhscdn.com/$originKey",
-                            quality = "原画",
-                            watermarkFree = true,
-                            headers = streamHeaders
-                        )
-                    )
-                }
-            }
+            val originKey = videoObj?.get("consumer").asObj()
+                ?.get("originVideoKey").asStr()
+                ?.takeIf { it.isNotBlank() }
 
             // Images + Live Photo videos inside imageList
             val images = mutableListOf<ImageItem>()
@@ -248,6 +211,7 @@ class XiaohongshuParser(
                     ?: obj["urlPre"].asStr()
                     ?: obj["url"].asStr()
                     ?: obj["infoList"].asArr()?.lastOrNull().asObj()?.get("url").asStr()
+                val traceId = obj["traceId"].asStr()
                 val liveStreamObj = obj["stream"].asObj()
                 val liveVideoUrl = (liveStreamObj?.get("h264").asArr()?.firstOrNull().asObj()?.get("masterUrl").asStr()
                     ?: liveStreamObj?.get("h265").asArr()?.firstOrNull().asObj()?.get("masterUrl").asStr())
@@ -256,7 +220,7 @@ class XiaohongshuParser(
                 if (!rawImg.isNullOrBlank()) {
                     images.add(
                         ImageItem(
-                            url = cleanXhsImageUrl(rawImg),
+                            url = cleanXhsImageUrl(rawImg, traceId),
                             width = obj["width"].asInt() ?: 0,
                             height = obj["height"].asInt() ?: 0,
                             headers = streamHeaders,
@@ -286,8 +250,25 @@ class XiaohongshuParser(
                     ?.let { "https://sns-img-hw.xhscdn.com/$it" }
                 ?: noteObj["cover"].asObj()?.get("url").asStr()?.let { cleanXhsImageUrl(it) }
 
-            val sortedStreams = streams.distinctBy { it.url }
+            val sortedTranscoded = streams.distinctBy { it.url }
                 .sortedWith(compareByDescending<VideoStream> { it.height }.thenByDescending { it.bitrate })
+
+            // Always prioritize uploader's original unwatermarked MP4 (originVideoKey) as primary stream
+            val sortedStreams = if (originKey != null) {
+                val maxH = sortedTranscoded.maxOfOrNull { it.height } ?: 0
+                val originStream = VideoStream(
+                    id = "xhs_origin",
+                    label = "原画无水印",
+                    url = "https://sns-video-bd.xhscdn.com/$originKey",
+                    quality = "原画",
+                    height = maxH,
+                    watermarkFree = true,
+                    headers = streamHeaders
+                )
+                (listOf(originStream) + sortedTranscoded).distinctBy { it.url }
+            } else {
+                sortedTranscoded
+            }
 
             if (sortedStreams.isEmpty() && images.isEmpty()) return null
 

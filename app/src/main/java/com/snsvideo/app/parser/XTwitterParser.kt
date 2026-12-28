@@ -186,7 +186,10 @@ class XTwitterParser(
                     }
                     "photo" -> {
                         if (!mediaThumb.isNullOrBlank()) {
-                            val origUrl = if (mediaThumb.contains("?")) mediaThumb else "$mediaThumb?format=jpg&name=orig"
+                            val origUrl = WatermarkSanitizer.sanitizeImageUrl(
+                                Platform.X_TWITTER,
+                                if (mediaThumb.contains("?")) mediaThumb else "$mediaThumb?format=jpg&name=orig"
+                            )
                             val sizes = obj["original_info"].asObj()
                             images.add(
                                 ImageItem(
@@ -219,10 +222,11 @@ class XTwitterParser(
                     val obj = elem.asObj() ?: return@forEach
                     val pUrl = obj["url"].asStr()
                     if (!pUrl.isNullOrBlank()) {
-                        if (coverUrl == null) coverUrl = pUrl
+                        val origUrl = WatermarkSanitizer.sanitizeImageUrl(Platform.X_TWITTER, pUrl)
+                        if (coverUrl == null) coverUrl = origUrl
                         images.add(
                             ImageItem(
-                                url = pUrl,
+                                url = origUrl,
                                 width = obj["width"].asInt() ?: 0,
                                 height = obj["height"].asInt() ?: 0
                             )
@@ -355,7 +359,10 @@ class XTwitterParser(
                         }
                     }
                     "image" -> {
-                        if (url.isNotBlank()) images.add(ImageItem(url = url, width = w, height = h))
+                        if (url.isNotBlank()) {
+                            val origUrl = WatermarkSanitizer.sanitizeImageUrl(Platform.X_TWITTER, url)
+                            images.add(ImageItem(url = origUrl, width = w, height = h))
+                        }
                     }
                 }
             }
@@ -471,8 +478,9 @@ class XTwitterParser(
 
             mediaObj["photos"].asArr()?.forEach { elem ->
                 val p = elem.asObj() ?: return@forEach
-                val url = p["url"].asStr().orEmpty()
-                if (url.isNotBlank()) {
+                val rawPhotoUrl = p["url"].asStr().orEmpty()
+                if (rawPhotoUrl.isNotBlank()) {
+                    val url = WatermarkSanitizer.sanitizeImageUrl(Platform.X_TWITTER, rawPhotoUrl)
                     if (coverUrl == null) coverUrl = url
                     images.add(
                         ImageItem(
