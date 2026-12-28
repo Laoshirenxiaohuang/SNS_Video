@@ -18,6 +18,7 @@ UI/UX 设计参考开源项目 **Seal**（Material 3 圆角卡片、多套主题
 ## 主要功能
 
 - **全平台统一无水印净化管线**：无论是原生解析还是公益/自定义 API 兜底，所有视频、图集、实况与封面出口均统一经过 `WatermarkSanitizer` 清洗（注：仅去除平台/CDN 动态水印，不处理创作者硬编码进画面的文字/Logo）
+- **OPPO / vivo / 小米实况照片深度兼容**：按本机品牌自动识别（亦可在设置中手动切换）并精准写入厂商 EXIF + XMP（OPPO 系 `Oplus_8388608` + `OpCamera`、小米系 `0x8897` + `MVIMG_` + `MicroVideo/MotionPhoto`、vivo 系标准 `MotionPhoto` + 可选旧版 OriginOS 双文件配对），默认直存 `DCIM/Camera`，并补齐抖音/小红书/微博/B站动态全平台实况提取
 - **快捷分享底部弹窗**：在任意 App 点击「分享 -> SNS Video」弹出半屏透明卡片，点选即可后台静默下载，不打断浏览
 - **前台保活服务 + 通知栏进度 + 断点续传**：大文件下载切后台或失败重试自动从 `.part` 断点 `Range` 续传
 - **预览播放器与缩略图全局代理**：Media3 ExoPlayer（`OkHttpDataSource`）与 Coil 全局复用代理配置及微博 `oslarge` -> `large` 自动回退

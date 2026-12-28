@@ -287,6 +287,31 @@ enum class ProxyType(val label: String) {
     SOCKS("SOCKS5")
 }
 
+enum class LivePhotoBrandProfile(val label: String, val subtitle: String) {
+    AUTO("自动识别本机", "按本机品牌自动匹配 OPPO / 小米 / vivo / 通用标准"),
+    OPPO("OPPO / 一加 / 真我", "注入 EXIF Oplus_8388608 + OpCamera XMP"),
+    XIAOMI("小米 / 红米", "注入 EXIF 0x8897 + MVIMG_ + MicroVideo/MotionPhoto"),
+    VIVO("vivo / iQOO", "标准 MotionPhoto 存入 DCIM/Camera（可选旧版双文件）"),
+    GOOGLE("通用 Google 标准", "标准 MotionPhoto V2 + MicroVideo V1（Pixel/三星/荣耀）")
+}
+
+fun detectDeviceLivePhotoBrand(manufacturer: String, brand: String): LivePhotoBrandProfile {
+    val combined = "$manufacturer $brand".lowercase()
+    return when {
+        combined.contains("oppo") ||
+            combined.contains("oneplus") ||
+            combined.contains("realme") ||
+            combined.contains("oplus") -> LivePhotoBrandProfile.OPPO
+        combined.contains("xiaomi") ||
+            combined.contains("redmi") ||
+            combined.contains("poco") ||
+            combined.contains("blackshark") -> LivePhotoBrandProfile.XIAOMI
+        combined.contains("vivo") ||
+            combined.contains("iqoo") -> LivePhotoBrandProfile.VIVO
+        else -> LivePhotoBrandProfile.GOOGLE
+    }
+}
+
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val amoledDark: Boolean = false,
@@ -301,6 +326,9 @@ data class AppSettings(
     val enablePublicApiFallback: Boolean = true,
     val preferPublicApi: Boolean = false,
     val saveLivePhotoAsMotionPhoto: Boolean = true,
+    val livePhotoBrandProfile: LivePhotoBrandProfile = LivePhotoBrandProfile.AUTO,
+    val livePhotoSaveToCameraDir: Boolean = true,
+    val vivoLegacyDualFileMode: Boolean = false,
     val alsoSaveLivePhotoVideo: Boolean = false,
     val saveXAnimatedGifAsGif: Boolean = true,
     val gifWechatOptimize: Boolean = true,

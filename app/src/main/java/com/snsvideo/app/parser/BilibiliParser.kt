@@ -253,30 +253,65 @@ class BilibiliParser(
             val draw = major?.get("draw").asObj()
 
             val images = mutableListOf<ImageItem>()
-            opus?.get("pics").asArr()?.forEach { elem ->
-                val obj = elem.asObj() ?: return@forEach
-                val rawUrl = obj["url"].asStr()?.takeIf { it.isNotBlank() } ?: return@forEach
+            val liveStreams = mutableListOf<VideoStream>()
+            opus?.get("pics").asArr()?.forEachIndexed { idx, elem ->
+                val obj = elem.asObj() ?: return@forEachIndexed
+                val rawUrl = obj["url"].asStr()?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+                val liveUrl = obj["live_url"].asStr()?.takeIf { it.isNotBlank() }?.let {
+                    WatermarkSanitizer.sanitizeVideoUrl(Platform.BILIBILI, it)
+                }
                 images.add(
                     ImageItem(
                         url = WatermarkSanitizer.sanitizeImageUrl(Platform.BILIBILI, rawUrl),
                         width = obj["width"].asInt() ?: 0,
                         height = obj["height"].asInt() ?: 0,
-                        headers = headers
+                        headers = headers,
+                        liveVideoUrl = liveUrl,
+                        liveVideoHeaders = if (liveUrl != null) headers else emptyMap()
                     )
                 )
+                if (!liveUrl.isNullOrBlank()) {
+                    liveStreams.add(
+                        VideoStream(
+                            id = "bili_live_$idx",
+                            label = "实况视频 ${idx + 1}",
+                            url = liveUrl,
+                            quality = "Live",
+                            watermarkFree = true,
+                            headers = headers
+                        )
+                    )
+                }
             }
             if (images.isEmpty()) {
-                draw?.get("items").asArr()?.forEach { elem ->
-                    val obj = elem.asObj() ?: return@forEach
-                    val rawUrl = obj["src"].asStr()?.takeIf { it.isNotBlank() } ?: return@forEach
+                draw?.get("items").asArr()?.forEachIndexed { idx, elem ->
+                    val obj = elem.asObj() ?: return@forEachIndexed
+                    val rawUrl = obj["src"].asStr()?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+                    val liveUrl = obj["live_url"].asStr()?.takeIf { it.isNotBlank() }?.let {
+                        WatermarkSanitizer.sanitizeVideoUrl(Platform.BILIBILI, it)
+                    }
                     images.add(
                         ImageItem(
                             url = WatermarkSanitizer.sanitizeImageUrl(Platform.BILIBILI, rawUrl),
                             width = obj["width"].asInt() ?: 0,
                             height = obj["height"].asInt() ?: 0,
-                            headers = headers
+                            headers = headers,
+                            liveVideoUrl = liveUrl,
+                            liveVideoHeaders = if (liveUrl != null) headers else emptyMap()
                         )
                     )
+                    if (!liveUrl.isNullOrBlank()) {
+                        liveStreams.add(
+                            VideoStream(
+                                id = "bili_live_$idx",
+                                label = "实况视频 ${idx + 1}",
+                                url = liveUrl,
+                                quality = "Live",
+                                watermarkFree = true,
+                                headers = headers
+                            )
+                        )
+                    }
                 }
             }
 
@@ -298,6 +333,7 @@ class BilibiliParser(
                 coverUrl = images.firstOrNull()?.url,
                 coverHeaders = headers,
                 mediaType = MediaType.IMAGE_GALLERY,
+                streams = liveStreams,
                 images = images
             )
         }

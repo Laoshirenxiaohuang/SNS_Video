@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.snsvideo.app.model.AccentPalette
 import com.snsvideo.app.model.AppSettings
+import com.snsvideo.app.model.LivePhotoBrandProfile
 import com.snsvideo.app.model.Platform
 import com.snsvideo.app.model.ProxyType
 import com.snsvideo.app.model.ThemeMode
@@ -35,6 +36,9 @@ class SettingsRepository(private val context: Context) {
         val ENABLE_PUBLIC_API_FALLBACK = booleanPreferencesKey("enable_public_api_fallback")
         val PREFER_PUBLIC_API = booleanPreferencesKey("prefer_public_api")
         val SAVE_LIVE_PHOTO_MOTION = booleanPreferencesKey("save_live_photo_as_motion_photo")
+        val LIVE_PHOTO_BRAND_PROFILE = stringPreferencesKey("live_photo_brand_profile")
+        val LIVE_PHOTO_SAVE_TO_CAMERA_DIR = booleanPreferencesKey("live_photo_save_to_camera_dir")
+        val VIVO_LEGACY_DUAL_FILE_MODE = booleanPreferencesKey("vivo_legacy_dual_file_mode")
         val ALSO_SAVE_LIVE_PHOTO_VIDEO = booleanPreferencesKey("also_save_live_photo_video")
         val SAVE_X_GIF_AS_GIF = booleanPreferencesKey("save_x_gif_as_gif")
         val GIF_WECHAT_OPTIMIZE = booleanPreferencesKey("gif_wechat_optimize")
@@ -73,6 +77,11 @@ class SettingsRepository(private val context: Context) {
             enablePublicApiFallback = prefs[Keys.ENABLE_PUBLIC_API_FALLBACK] ?: true,
             preferPublicApi = prefs[Keys.PREFER_PUBLIC_API] ?: false,
             saveLivePhotoAsMotionPhoto = prefs[Keys.SAVE_LIVE_PHOTO_MOTION] ?: true,
+            livePhotoBrandProfile = prefs[Keys.LIVE_PHOTO_BRAND_PROFILE]
+                ?.let { runCatching { LivePhotoBrandProfile.valueOf(it) }.getOrNull() }
+                ?: LivePhotoBrandProfile.AUTO,
+            livePhotoSaveToCameraDir = prefs[Keys.LIVE_PHOTO_SAVE_TO_CAMERA_DIR] ?: true,
+            vivoLegacyDualFileMode = prefs[Keys.VIVO_LEGACY_DUAL_FILE_MODE] ?: false,
             alsoSaveLivePhotoVideo = prefs[Keys.ALSO_SAVE_LIVE_PHOTO_VIDEO] ?: false,
             saveXAnimatedGifAsGif = prefs[Keys.SAVE_X_GIF_AS_GIF] ?: true,
             gifWechatOptimize = prefs[Keys.GIF_WECHAT_OPTIMIZE] ?: true,
@@ -133,6 +142,18 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateSaveLivePhotoAsMotionPhoto(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.SAVE_LIVE_PHOTO_MOTION] = enabled }
+    }
+
+    suspend fun updateLivePhotoBrandProfile(profile: LivePhotoBrandProfile) {
+        context.settingsDataStore.edit { it[Keys.LIVE_PHOTO_BRAND_PROFILE] = profile.name }
+    }
+
+    suspend fun updateLivePhotoSaveToCameraDir(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.LIVE_PHOTO_SAVE_TO_CAMERA_DIR] = enabled }
+    }
+
+    suspend fun updateVivoLegacyDualFileMode(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.VIVO_LEGACY_DUAL_FILE_MODE] = enabled }
     }
 
     suspend fun updateAlsoSaveLivePhotoVideo(enabled: Boolean) {

@@ -12,6 +12,7 @@ import com.snsvideo.app.model.AccentPalette
 import com.snsvideo.app.model.AppSettings
 import com.snsvideo.app.model.DownloadTask
 import com.snsvideo.app.model.HistoryItem
+import com.snsvideo.app.model.LivePhotoBrandProfile
 import com.snsvideo.app.model.MediaAsset
 import com.snsvideo.app.model.MediaPageItem
 import com.snsvideo.app.model.ParseException
@@ -503,6 +504,16 @@ class MainViewModel(
     }
     fun setSaveLivePhotoAsMotionPhoto(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.updateSaveLivePhotoAsMotionPhoto(enabled)
+    }
+    fun setLivePhotoBrandProfile(profile: LivePhotoBrandProfile) = viewModelScope.launch {
+        settingsRepository.updateLivePhotoBrandProfile(profile)
+        emitSnackbar("已切换实况照片兼容模式：${profile.label}")
+    }
+    fun setLivePhotoSaveToCameraDir(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.updateLivePhotoSaveToCameraDir(enabled)
+    }
+    fun setVivoLegacyDualFileMode(enabled: Boolean) = viewModelScope.launch {
+        settingsRepository.updateVivoLegacyDualFileMode(enabled)
     }
     fun setAlsoSaveLivePhotoVideo(enabled: Boolean) = viewModelScope.launch {
         settingsRepository.updateAlsoSaveLivePhotoVideo(enabled)

@@ -16,6 +16,7 @@ import com.snsvideo.app.model.DownloadStatus
 import com.snsvideo.app.model.DownloadTask
 import com.snsvideo.app.model.HistoryItem
 import com.snsvideo.app.model.ImageItem
+import com.snsvideo.app.model.LivePhotoBrandProfile
 import com.snsvideo.app.model.MediaAsset
 import com.snsvideo.app.model.MediaType
 import com.snsvideo.app.model.ParsedMedia
@@ -440,12 +441,23 @@ class VideoDownloader(
                         downloadUrlToFile(liveUrl, img.liveVideoHeaders.ifEmpty { img.headers }, settings, tempVideo)
 
                         if (settings.saveLivePhotoAsMotionPhoto) {
-                            updateTask(task.id) {
-                                it.copy(currentItemStatus = "[$seq/$totalCount] 正在合成为相册实况…")
+                            val effectiveProfile = MotionPhotoMuxer.resolveEffectiveProfile(settings.livePhotoBrandProfile)
+                            val ts = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                            val liveBaseName = when (effectiveProfile) {
+                                LivePhotoBrandProfile.XIAOMI, LivePhotoBrandProfile.GOOGLE -> "MVIMG_${ts}_${safeBase}_${seq}"
+                                else -> "IMG_${ts}_${safeBase}_${seq}"
                             }
-                            val motionBytes = MotionPhotoMuxer.buildMotionPhoto(imgBytes, tempVideo, tempMp4)
-                            val mvName = "MVIMG_${safeBase}_${seq}_${System.currentTimeMillis() % 10000}.jpg"
-                            val saved = writeToMediaStore(mvName, "image/jpeg", platformSubfolder(task.platform, settings)) { out ->
+                            val useCameraDir = settings.livePhotoSaveToCameraDir
+                            updateTask(task.id) {
+                                it.copy(currentItemStatus = "[$seq/$totalCount] 正在合成 ${effectiveProfile.label} 实况照片…")
+                            }
+                            val motionBytes = MotionPhotoMuxer.buildMotionPhoto(imgBytes, tempVideo, tempMp4, effectiveProfile)
+                            val saved = writeToMediaStore(
+                                fileName = "$liveBaseName.jpg",
+                                mimeType = "image/jpeg",
+                                subfolder = if (useCameraDir) null else platformSubfolder(task.platform, settings),
+                                saveToCameraDir = useCameraDir
+                            ) { out ->
                                 out.write(motionBytes)
                                 motionBytes.size.toLong()
                             }
@@ -453,6 +465,21 @@ class VideoDownloader(
                             lastUri = saved.uri
                             lastDisplayPath = saved.displayPath
                             lastMime = "image/jpeg"
+
+                            val savePairedMp4 = (effectiveProfile == LivePhotoBrandProfile.VIVO && settings.vivoLegacyDualFileMode) ||
+                                settings.alsoSaveLivePhotoVideo
+                            if (savePairedMp4) {
+                                val readyMp4 = MotionPhotoMuxer.remuxToMp4IfNeeded(tempVideo, tempMp4)
+                                val vidSaved = writeToMediaStore(
+                                    fileName = "$liveBaseName.mp4",
+                                    mimeType = "video/mp4",
+                                    subfolder = if (useCameraDir) null else platformSubfolder(task.platform, settings),
+                                    saveToCameraDir = useCameraDir
+                                ) { out ->
+                                    readyMp4.inputStream().use { input -> input.copyTo(out) }
+                                }
+                                totalWritten += vidSaved.bytesWritten
+                            }
                         } else {
                             val ext = guessExtension(img.url, "image/jpeg")
                             val imgSaved = writeToMediaStore("${safeBase}_${seq}.$ext", "image/jpeg", platformSubfolder(task.platform, settings)) { out ->
@@ -463,20 +490,15 @@ class VideoDownloader(
                             lastUri = imgSaved.uri
                             lastDisplayPath = imgSaved.displayPath
                             lastMime = "image/jpeg"
-                        }
 
-                        if (settings.alsoSaveLivePhotoVideo || !settings.saveLivePhotoAsMotionPhoto) {
                             val readyMp4 = MotionPhotoMuxer.remuxToMp4IfNeeded(tempVideo, tempMp4)
-                            val vidName = "${safeBase}_live_${seq}.mp4"
-                            val vidSaved = writeToMediaStore(vidName, "video/mp4", platformSubfolder(task.platform, settings)) { out ->
+                            val vidSaved = writeToMediaStore("${safeBase}_live_${seq}.mp4", "video/mp4", platformSubfolder(task.platform, settings)) { out ->
                                 readyMp4.inputStream().use { input -> input.copyTo(out) }
                             }
                             totalWritten += vidSaved.bytesWritten
-                            if (!settings.saveLivePhotoAsMotionPhoto) {
-                                lastUri = vidSaved.uri
-                                lastDisplayPath = vidSaved.displayPath
-                                lastMime = "video/mp4"
-                            }
+                            lastUri = vidSaved.uri
+                            lastDisplayPath = vidSaved.displayPath
+                            lastMime = "video/mp4"
                         }
                     } finally {
                         runCatching { tempVideo.delete() }
@@ -999,17 +1021,23 @@ class VideoDownloader(
         fileName: String,
         mimeType: String,
         subfolder: String? = null,
+        saveToCameraDir: Boolean = false,
         writer: suspend (OutputStream) -> Long
     ): SavedResult {
         val isAudio = mimeType.startsWith("audio/")
         val isImage = mimeType.startsWith("image/")
 
-        val baseFolder = when {
-            isAudio -> "Music/SNS_Video"
-            isImage -> "Pictures/SNS_Video"
-            else -> "Movies/SNS_Video"
+        val folderName = when {
+            saveToCameraDir && !isAudio -> "DCIM/Camera"
+            else -> {
+                val baseFolder = when {
+                    isAudio -> "Music/SNS_Video"
+                    isImage -> "Pictures/SNS_Video"
+                    else -> "Movies/SNS_Video"
+                }
+                if (!subfolder.isNullOrBlank()) "$baseFolder/$subfolder" else baseFolder
+            }
         }
-        val folderName = if (!subfolder.isNullOrBlank()) "$baseFolder/$subfolder" else baseFolder
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collection = when {
@@ -1044,8 +1072,12 @@ class VideoDownloader(
                 isImage -> Environment.DIRECTORY_PICTURES
                 else -> Environment.DIRECTORY_MOVIES
             }
-            val sub = if (!subfolder.isNullOrBlank()) "SNS_Video/$subfolder" else "SNS_Video"
-            val targetDir = File(Environment.getExternalStoragePublicDirectory(dirType), sub)
+            val targetDir = if (saveToCameraDir && !isAudio) {
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "Camera")
+            } else {
+                val sub = if (!subfolder.isNullOrBlank()) "SNS_Video/$subfolder" else "SNS_Video"
+                File(Environment.getExternalStoragePublicDirectory(dirType), sub)
+            }
             if (!targetDir.exists()) targetDir.mkdirs()
             val outFile = File(targetDir, fileName)
             val bytes = FileOutputStream(outFile).use { out -> writer(out) }

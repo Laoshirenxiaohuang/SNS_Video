@@ -77,8 +77,10 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.snsvideo.app.BuildConfig
+import com.snsvideo.app.media.MotionPhotoMuxer
 import com.snsvideo.app.model.AccentPalette
 import com.snsvideo.app.model.AppSettings
+import com.snsvideo.app.model.LivePhotoBrandProfile
 import com.snsvideo.app.model.Platform
 import com.snsvideo.app.model.ProxyType
 import com.snsvideo.app.model.ThemeMode
@@ -105,6 +107,7 @@ fun SettingsScreen(
     var showApiDialog by remember { mutableStateOf(false) }
     var showMirrorDialog by remember { mutableStateOf(false) }
     var showTemplateDialog by remember { mutableStateOf(false) }
+    var showLivePhotoProfileDialog by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -324,9 +327,35 @@ fun SettingsScreen(
                     SwitchPreferenceRow(
                         icon = Icons.Outlined.MotionPhotosOn,
                         title = "实况视频合成为相册实况",
-                        subtitle = "生成 Google Motion Photo 双标 MVIMG_*.jpg，兼容小米/OPPO/vivo/三星/荣耀相册",
+                        subtitle = "按 OPPO / 小米 / vivo 专属 EXIF + XMP 协议封装单文件实况照片",
                         checked = settings.saveLivePhotoAsMotionPhoto,
                         onCheckedChange = { viewModel.setSaveLivePhotoAsMotionPhoto(it) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                    ClickPreferenceRow(
+                        icon = Icons.Outlined.MotionPhotosOn,
+                        title = "实况照片机型兼容模式",
+                        subtitle = if (settings.livePhotoBrandProfile == LivePhotoBrandProfile.AUTO) {
+                            val detected = MotionPhotoMuxer.resolveEffectiveProfile(LivePhotoBrandProfile.AUTO)
+                            "自动识别本机（当前：${detected.label}）"
+                        } else {
+                            "${settings.livePhotoBrandProfile.label} · ${settings.livePhotoBrandProfile.subtitle}"
+                        },
+                        onClick = { showLivePhotoProfileDialog = true }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                    SwitchPreferenceRow(
+                        title = "实况照片直存 DCIM/Camera",
+                        subtitle = "提升 OPPO / vivo / 小米原生相册的实况自动识别率",
+                        checked = settings.livePhotoSaveToCameraDir,
+                        onCheckedChange = { viewModel.setLivePhotoSaveToCameraDir(it) }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
+                    SwitchPreferenceRow(
+                        title = "vivo 旧版 OriginOS 双文件兼容",
+                        subtitle = "在 vivo 机型额外保存同名 .mp4，兼容早期双文件版相册配对",
+                        checked = settings.vivoLegacyDualFileMode,
+                        onCheckedChange = { viewModel.setVivoLegacyDualFileMode(it) }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp)
                     SwitchPreferenceRow(
@@ -499,6 +528,17 @@ fun SettingsScreen(
             onSave = { tpl ->
                 viewModel.setFilenameTemplate(tpl)
                 showTemplateDialog = false
+            }
+        )
+    }
+
+    if (showLivePhotoProfileDialog) {
+        LivePhotoProfileDialog(
+            selected = settings.livePhotoBrandProfile,
+            onDismiss = { showLivePhotoProfileDialog = false },
+            onSelect = { profile ->
+                viewModel.setLivePhotoBrandProfile(profile)
+                showLivePhotoProfileDialog = false
             }
         )
     }
@@ -1012,6 +1052,69 @@ private fun FilenameTemplateDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun LivePhotoProfileDialog(
+    selected: LivePhotoBrandProfile,
+    onDismiss: () -> Unit,
+    onSelect: (LivePhotoBrandProfile) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("实况照片机型兼容模式") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LivePhotoBrandProfile.entries.forEach { profile ->
+                    val isSelected = profile == selected
+                    Surface(
+                        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onSelect(profile) }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = profile.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = profile.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    Icons.Outlined.Check,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
         }
     )
 }
