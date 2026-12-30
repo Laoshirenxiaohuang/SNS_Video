@@ -3,8 +3,9 @@ package com.snsvideo.app.media
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.os.Build
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.OutputStream
 
 data class GifFrame(
@@ -15,22 +16,29 @@ data class GifFrame(
 )
 
 /**
- * Pure-Kotlin GIF89a animated image encoder with median-cut 256-color quantization and LZW compression.
- * Zero external dependencies — converts X / Twitter animated MP4 loops into real shareable `.gif` files.
+ * Streaming pure-Kotlin GIF89a animated image encoder with median-cut 256-color quantization,
+ * optional Floyd-Steinberg error-diffusion dithering, and LZW compression.
+ * Encodes one frame at a time to keep peak RAM minimal on Android devices.
  */
-object GifEncoder {
+class GifStreamEncoder(
+    private val output: OutputStream,
+    private val width: Int,
+    private val height: Int,
+    private val dither: Boolean = false
+) {
+    private var headerWritten = false
+    private var finished = false
 
-    fun encode(frames: List<GifFrame>, output: OutputStream, dither: Boolean = false) {
-        require(frames.isNotEmpty()) { "At least one frame is required to encode GIF" }
-        val width = frames.first().width
-        val height = frames.first().height
+    fun writeHeader() {
+        if (headerWritten) return
+        headerWritten = true
 
         // 1. Header: GIF89a
         output.write("GIF89a".toByteArray(Charsets.US_ASCII))
 
         // 2. Logical Screen Descriptor (no global color table; each frame uses its own optimal 256-color LCT)
-        writeShortLE(output, width)
-        writeShortLE(output, height)
+        GifEncoder.writeShortLE(output, width)
+        GifEncoder.writeShortLE(output, height)
         output.write(0x70) // 8-bit color resolution, no global color table
         output.write(0x00) // Background color index
         output.write(0x00) // Pixel aspect ratio
@@ -45,43 +53,71 @@ object GifEncoder {
                 0x03, 0x01, 0x00, 0x00, 0x00
             )
         )
+    }
 
-        // 4. Write each frame
-        for (frame in frames) {
-            val palette = buildMedianCutPalette(frame.argbPixels)
-            val indexed = mapPixelsToPalette(frame.argbPixels, palette, frame.width, frame.height, dither)
-            val delayCs = (frame.delayMs / 10).coerceIn(2, 65535)
-
-            // Graphic Control Extension
-            output.write(0x21)
-            output.write(0xF9)
-            output.write(0x04)
-            output.write(0x04) // Disposal method = do not dispose
-            writeShortLE(output, delayCs)
-            output.write(0x00) // No transparent index
-            output.write(0x00) // Block terminator
-
-            // Image Descriptor
-            output.write(0x2C)
-            writeShortLE(output, 0)
-            writeShortLE(output, 0)
-            writeShortLE(output, frame.width)
-            writeShortLE(output, frame.height)
-            output.write(0x87) // Local color table flag=1, size=2^(7+1)=256
-
-            // Local Color Table (256 * 3 bytes)
-            output.write(palette)
-
-            // LZW-compressed pixel indices (minCodeSize = 8)
-            writeLzwData(output, indexed, minCodeSize = 8)
+    fun addFrame(argbPixels: IntArray, delayMs: Int) {
+        require(argbPixels.size == width * height) {
+            "Frame pixel count ${argbPixels.size} does not match ${width}x${height}"
         }
+        if (!headerWritten) writeHeader()
 
-        // 5. GIF Trailer
+        val palette = GifEncoder.buildMedianCutPalette(argbPixels)
+        val indexed = GifEncoder.mapPixelsToPalette(argbPixels, palette, width, height, dither)
+        val delayCs = (delayMs / 10).coerceIn(2, 65535)
+
+        // Graphic Control Extension
+        output.write(0x21)
+        output.write(0xF9)
+        output.write(0x04)
+        output.write(0x04) // Disposal method = do not dispose
+        GifEncoder.writeShortLE(output, delayCs)
+        output.write(0x00) // No transparent index
+        output.write(0x00) // Block terminator
+
+        // Image Descriptor
+        output.write(0x2C)
+        GifEncoder.writeShortLE(output, 0)
+        GifEncoder.writeShortLE(output, 0)
+        GifEncoder.writeShortLE(output, width)
+        GifEncoder.writeShortLE(output, height)
+        output.write(0x87) // Local color table flag=1, size=2^(7+1)=256
+
+        // Local Color Table (256 * 3 bytes)
+        output.write(palette)
+
+        // LZW-compressed pixel indices (minCodeSize = 8)
+        GifEncoder.writeLzwData(output, indexed, minCodeSize = 8)
+    }
+
+    fun finish() {
+        if (finished) return
+        finished = true
+        if (!headerWritten) writeHeader()
+        // GIF Trailer
         output.write(0x3B)
         output.flush()
     }
+}
 
-    private fun writeShortLE(output: OutputStream, value: Int) {
+/**
+ * Pure-Kotlin GIF89a animated image encoder with median-cut 256-color quantization and LZW compression.
+ * Zero external dependencies — converts X / Twitter animated MP4 loops into real shareable `.gif` files.
+ */
+object GifEncoder {
+
+    fun encode(frames: List<GifFrame>, output: OutputStream, dither: Boolean = false) {
+        require(frames.isNotEmpty()) { "At least one frame is required to encode GIF" }
+        val width = frames.first().width
+        val height = frames.first().height
+        val stream = GifStreamEncoder(output, width, height, dither = dither)
+        stream.writeHeader()
+        for (frame in frames) {
+            stream.addFrame(frame.argbPixels, frame.delayMs)
+        }
+        stream.finish()
+    }
+
+    internal fun writeShortLE(output: OutputStream, value: Int) {
         output.write(value and 0xFF)
         output.write((value ushr 8) and 0xFF)
     }
@@ -175,7 +211,7 @@ object GifEncoder {
         }
     }
 
-    private fun buildMedianCutPalette(argbPixels: IntArray): ByteArray {
+    internal fun buildMedianCutPalette(argbPixels: IntArray): ByteArray {
         val targetSamples = 4096
         val step = (argbPixels.size / targetSamples).coerceAtLeast(1)
         val sampleCount = (argbPixels.size + step - 1) / step
@@ -218,7 +254,7 @@ object GifEncoder {
         return palette
     }
 
-    private fun mapPixelsToPalette(
+    internal fun mapPixelsToPalette(
         argbPixels: IntArray,
         palette: ByteArray,
         width: Int,
@@ -315,7 +351,7 @@ object GifEncoder {
         return out
     }
 
-    private fun writeLzwData(output: OutputStream, pixels: ByteArray, minCodeSize: Int) {
+    internal fun writeLzwData(output: OutputStream, pixels: ByteArray, minCodeSize: Int) {
         output.write(minCodeSize)
 
         val clearCode = 1 shl minCodeSize
@@ -358,6 +394,18 @@ object GifEncoder {
             codeSize = minCodeSize + 1
         }
 
+        if (pixels.isEmpty()) {
+            emitCode(clearCode)
+            emitCode(eofCode)
+            if (bitCount > 0) emitByte(bitBuffer and 0xFF)
+            if (subBlockLen > 0) {
+                output.write(subBlockLen)
+                output.write(subBlock, 0, subBlockLen)
+            }
+            output.write(0x00)
+            return
+        }
+
         emitCode(clearCode)
         var prefix = pixels[0].toInt() and 0xFF
 
@@ -395,6 +443,9 @@ object GifEncoder {
         }
 
         emitCode(prefix)
+        if (nextCode >= (1 shl codeSize) && codeSize < 12) {
+            codeSize++
+        }
         emitCode(eofCode)
 
         if (bitCount > 0) {
@@ -410,12 +461,49 @@ object GifEncoder {
 
 object VideoToGifConverter {
 
+    private class SizeLimitExceededException : RuntimeException()
+
+    private class SizeLimitedOutputStream(
+        private val delegate: OutputStream,
+        private val maxBytes: Long
+    ) : OutputStream() {
+        var bytesWritten: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            bytesWritten++
+            if (bytesWritten > maxBytes) throw SizeLimitExceededException()
+            delegate.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            bytesWritten += len
+            if (bytesWritten > maxBytes) throw SizeLimitExceededException()
+            delegate.write(b, off, len)
+        }
+
+        override fun flush() = delegate.flush()
+    }
+
     private val wechatPresets = listOf(
         420 to 12,
         320 to 10,
         240 to 8,
         200 to 6
     )
+
+    fun isGifFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 6L) return false
+        return runCatching {
+            val header = ByteArray(6)
+            FileInputStream(file).use { input ->
+                val read = input.read(header)
+                if (read < 6) return false
+            }
+            val sig = String(header, Charsets.US_ASCII)
+            sig == "GIF87a" || sig == "GIF89a"
+        }.getOrDefault(false)
+    }
 
     fun convertMp4ToGif(
         mp4File: File,
@@ -428,38 +516,76 @@ object VideoToGifConverter {
         dither: Boolean = true,
         onProgress: (Float) -> Unit = {}
     ) {
+        if (isGifFile(mp4File)) {
+            mp4File.inputStream().use { it.copyTo(outputStream) }
+            outputStream.flush()
+            onProgress(1f)
+            return
+        }
+
         if (maxFileSizeBytes <= 0L) {
             encodePreset(mp4File, outputStream, maxSidePx, fps, maxDurationMs, maxFrames, dither, onProgress)
             return
         }
 
         val presets = wechatPresets.filter { it.first <= maxSidePx }.ifEmpty { listOf(maxSidePx to fps) }
-        var lastBytes = ByteArray(0)
-        presets.forEachIndexed { idx, (side, targetFps) ->
-            val buf = ByteArrayOutputStream()
-            encodePreset(
-                mp4File = mp4File,
-                outputStream = buf,
-                maxSidePx = side,
-                fps = targetFps,
-                maxDurationMs = maxDurationMs,
-                maxFrames = maxFrames,
-                dither = dither,
-                onProgress = { pct ->
-                    onProgress(((idx.toFloat() + pct) / presets.size.toFloat()).coerceIn(0f, 0.99f))
+        val tempDir = mp4File.parentFile?.takeIf { it.exists() }
+        var winningFile: File? = null
+        try {
+            presets.forEachIndexed { idx, (side, targetFps) ->
+                val isLast = idx == presets.lastIndex
+                val tempOut = File.createTempFile("gif_pass_", ".gif", tempDir)
+                val exceeded = try {
+                    FileOutputStream(tempOut).use { fos ->
+                        val targetOut: OutputStream = if (isLast) {
+                            fos
+                        } else {
+                            SizeLimitedOutputStream(fos, maxFileSizeBytes)
+                        }
+                        encodePreset(
+                            mp4File = mp4File,
+                            outputStream = targetOut,
+                            maxSidePx = side,
+                            fps = targetFps,
+                            maxDurationMs = maxDurationMs,
+                            maxFrames = maxFrames,
+                            dither = dither,
+                            onProgress = { pct ->
+                                onProgress(((idx.toFloat() + pct) / presets.size.toFloat()).coerceIn(0f, 0.99f))
+                            }
+                        )
+                    }
+                    false
+                } catch (_: SizeLimitExceededException) {
+                    true
                 }
-            )
-            lastBytes = buf.toByteArray()
-            if (lastBytes.size.toLong() <= maxFileSizeBytes) {
-                outputStream.write(lastBytes)
-                outputStream.flush()
-                onProgress(1f)
-                return
+
+                if (!exceeded && tempOut.length() > 0L && (tempOut.length() <= maxFileSizeBytes || isLast)) {
+                    winningFile?.delete()
+                    winningFile = tempOut
+                    if (tempOut.length() <= maxFileSizeBytes) {
+                        tempOut.inputStream().use { it.copyTo(outputStream) }
+                        outputStream.flush()
+                        onProgress(1f)
+                        return
+                    }
+                } else {
+                    if (isLast && tempOut.length() > 0L) {
+                        winningFile?.delete()
+                        winningFile = tempOut
+                    } else {
+                        tempOut.delete()
+                    }
+                }
             }
+
+            val finalFile = winningFile ?: throw IllegalStateException("GIF 编码失败：未生成有效文件")
+            finalFile.inputStream().use { it.copyTo(outputStream) }
+            outputStream.flush()
+            onProgress(1f)
+        } finally {
+            runCatching { winningFile?.delete() }
         }
-        outputStream.write(lastBytes)
-        outputStream.flush()
-        onProgress(1f)
     }
 
     private fun encodePreset(
@@ -479,57 +605,120 @@ object VideoToGifConverter {
                 ?.toLongOrNull()
                 ?.coerceIn(200L, maxDurationMs)
                 ?: 3000L
-            val origW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                ?.toIntOrNull()
-                ?: 480
-            val origH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                ?.toIntOrNull()
-                ?: 480
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 480
+            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 480
+            val (origW, origH) = if (rotation == 90 || rotation == 270) rawH to rawW else rawW to rawH
 
             val scale = if (maxOf(origW, origH) > maxSidePx) {
                 maxSidePx.toFloat() / maxOf(origW, origH).toFloat()
             } else 1f
-            val targetW = (origW * scale).toInt().coerceAtLeast(16)
-            val targetH = (origH * scale).toInt().coerceAtLeast(16)
+            val targetW = ((origW * scale).toInt() and 1.inv()).coerceAtLeast(16)
+            val targetH = ((origH * scale).toInt() and 1.inv()).coerceAtLeast(16)
 
             val stepMs = (1000L / fps.coerceIn(4, 20)).coerceAtLeast(50L)
+            val maxSeekUs = (durationMs - 15L).coerceAtLeast(0L) * 1000L
             val totalFrames = ((durationMs / stepMs).toInt() + 1).coerceIn(1, maxFrames)
-            val frames = ArrayList<GifFrame>(totalFrames)
+
+            val encoder = GifStreamEncoder(outputStream, targetW, targetH, dither = dither)
+            encoder.writeHeader()
+            val pixelBuffer = IntArray(targetW * targetH)
+            var writtenFrames = 0
 
             for (i in 0 until totalFrames) {
-                val timeUs = (i * stepMs * 1000L).coerceAtMost(durationMs * 1000L)
-                val bmp: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    retriever.getScaledFrameAtTime(
-                        timeUs,
-                        MediaMetadataRetriever.OPTION_CLOSEST,
-                        targetW,
-                        targetH
-                    )
-                } else {
-                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)?.let { raw ->
-                        if (raw.width != targetW || raw.height != targetH) {
-                            val scaled = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
-                            if (scaled !== raw) raw.recycle()
-                            scaled
-                        } else raw
+                val timeUs = (i * stepMs * 1000L).coerceAtMost(maxSeekUs)
+                val raw = decodeFrame(retriever, timeUs, targetW, targetH)
+                if (raw != null) {
+                    val readable = toReadableArgbBitmap(raw, targetW, targetH)
+                    try {
+                        readable.getPixels(pixelBuffer, 0, targetW, 0, 0, targetW, targetH)
+                        encoder.addFrame(pixelBuffer, stepMs.toInt())
+                        writtenFrames++
+                    } finally {
+                        readable.recycle()
                     }
                 }
-                if (bmp != null) {
-                    val pixels = IntArray(bmp.width * bmp.height)
-                    bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                    frames.add(GifFrame(bmp.width, bmp.height, pixels, stepMs.toInt()))
-                    bmp.recycle()
-                }
-                onProgress(((i + 1).toFloat() / totalFrames.toFloat()) * 0.65f)
+                onProgress(((i + 1).toFloat() / totalFrames.toFloat()) * 0.9f)
             }
 
-            if (frames.isEmpty()) {
+            if (writtenFrames <= 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+                    ?.toIntOrNull() ?: 0
+                if (frameCount > 1) {
+                    val targetCount = minOf(frameCount, totalFrames).coerceAtLeast(2)
+                    val idxDelayMs = (durationMs / targetCount).toInt().coerceIn(20, 500)
+                    for (j in 0 until targetCount) {
+                        val frameIdx = ((j.toLong() * (frameCount - 1)) / (targetCount - 1)).toInt()
+                        val raw = runCatching { retriever.getFrameAtIndex(frameIdx) }.getOrNull()
+                        if (raw != null) {
+                            val readable = toReadableArgbBitmap(raw, targetW, targetH)
+                            try {
+                                readable.getPixels(pixelBuffer, 0, targetW, 0, 0, targetW, targetH)
+                                encoder.addFrame(pixelBuffer, idxDelayMs)
+                                writtenFrames++
+                            } finally {
+                                readable.recycle()
+                            }
+                        }
+                        onProgress(0.9f + ((j + 1).toFloat() / targetCount.toFloat()) * 0.09f)
+                    }
+                }
+            }
+
+            if (writtenFrames == 0) {
                 throw IllegalStateException("无法从视频中提取有效帧以生成 GIF")
             }
-            GifEncoder.encode(frames, outputStream, dither = dither)
+            encoder.finish()
             onProgress(1f)
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private fun decodeFrame(
+        retriever: MediaMetadataRetriever,
+        timeUs: Long,
+        targetW: Int,
+        targetH: Int
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching {
+                retriever.getScaledFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST,
+                    targetW,
+                    targetH
+                )
+            }.getOrNull()?.let { return it }
+        }
+        runCatching {
+            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+        }.getOrNull()?.let { return it }
+        return runCatching {
+            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }.getOrNull()
+    }
+
+    private fun toReadableArgbBitmap(raw: Bitmap, targetW: Int, targetH: Int): Bitmap {
+        var current = raw
+        if (current.config != Bitmap.Config.ARGB_8888) {
+            val copied = current.copy(Bitmap.Config.ARGB_8888, false)
+            current.recycle()
+            if (copied == null) {
+                throw IllegalStateException("无法将视频帧转换为 ARGB_8888 位图")
+            }
+            current = copied
+        }
+        if (current.width != targetW || current.height != targetH) {
+            val scaled = Bitmap.createScaledBitmap(current, targetW, targetH, true)
+            if (scaled !== current) {
+                current.recycle()
+            }
+            current = scaled
+        }
+        return current
     }
 }

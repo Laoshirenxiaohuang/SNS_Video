@@ -5,6 +5,12 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -18,19 +24,24 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -47,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -58,8 +70,10 @@ import com.snsvideo.app.model.AppSettings
 import com.snsvideo.app.model.AssetKind
 import com.snsvideo.app.model.MediaType
 import com.snsvideo.app.model.ParsedMedia
+import com.snsvideo.app.model.formatFileSize
 import com.snsvideo.app.model.toSelectableAssets
 import com.snsvideo.app.ui.components.PlatformPill
+import com.snsvideo.app.ui.components.StatusTag
 import com.snsvideo.app.ui.theme.SnsVideoTheme
 import kotlinx.coroutines.flow.first
 
@@ -306,17 +320,100 @@ private fun QuickDownloadSheet(
                         }
 
                         if (assets.size <= 1 && media.streams.isNotEmpty() && media.mediaType != MediaType.GIF) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            val selectedStream = media.streams.firstOrNull { it.id == selectedStreamId }
+                                ?: media.streams.first()
+                            val canExpandPicker = media.streams.size > 1
+                            var streamPickerExpanded by remember(media.id) { mutableStateOf(false) }
+                            val chevronRotation by animateFloatAsState(
+                                targetValue = if (streamPickerExpanded) 180f else 0f,
+                                label = "quickStreamChevron"
+                            )
+
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                media.streams.take(4).forEach { s ->
-                                    FilterChip(
-                                        selected = s.id == selectedStreamId,
-                                        onClick = { onSelectStream(s.id) },
-                                        label = { Text(s.label, maxLines = 1) },
-                                        shape = RoundedCornerShape(10.dp)
-                                    )
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = canExpandPicker) {
+                                                streamPickerExpanded = !streamPickerExpanded
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = "画质：${selectedStream.label}",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (canExpandPicker) {
+                                                StatusTag(
+                                                    text = "共 ${media.streams.size} 项",
+                                                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                                )
+                                            }
+                                        }
+                                        if (canExpandPicker) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.ExpandMore,
+                                                contentDescription = if (streamPickerExpanded) "收起" else "展开",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .size(20.dp)
+                                                    .rotate(chevronRotation)
+                                            )
+                                        }
+                                    }
+
+                                    AnimatedVisibility(
+                                        visible = streamPickerExpanded && canExpandPicker,
+                                        enter = expandVertically() + fadeIn(),
+                                        exit = shrinkVertically() + fadeOut()
+                                    ) {
+                                        Column {
+                                            HorizontalDivider(
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                            )
+                                            FlowRow(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 180.dp)
+                                                    .verticalScroll(rememberScrollState())
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                media.streams.forEach { s ->
+                                                    val suffix = when {
+                                                        s.sizeBytes != null && s.sizeBytes > 0L ->
+                                                            " · ${formatFileSize(s.sizeBytes)}"
+                                                        s.bitrate > 0L ->
+                                                            " · ${s.bitrate / 1000} kbps"
+                                                        else -> ""
+                                                    }
+                                                    FilterChip(
+                                                        selected = s.id == selectedStream.id,
+                                                        onClick = { onSelectStream(s.id) },
+                                                        label = { Text(s.label + suffix, maxLines = 1) },
+                                                        shape = RoundedCornerShape(10.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

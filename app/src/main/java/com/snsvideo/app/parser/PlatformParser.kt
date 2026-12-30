@@ -68,6 +68,9 @@ object PlatformDetector {
                 host == "twitter.com" || host.endsWith(".twitter.com") ||
                 host == "fxtwitter.com" || host.endsWith(".fxtwitter.com") ||
                 host == "vxtwitter.com" || host.endsWith(".vxtwitter.com") ||
+                host == "fixvx.com" || host.endsWith(".fixvx.com") ||
+                host == "girlcockx.com" || host.endsWith(".girlcockx.com") ||
+                host == "twimg.com" || host.endsWith(".twimg.com") ||
                 host == "fixupx.com" || host == "t.co" -> Platform.X_TWITTER
 
             host == "douyin.com" || host.endsWith(".douyin.com") ||

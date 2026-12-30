@@ -400,12 +400,30 @@ class MainViewModel(
                     runCatching {
                         val media = parseEngine.parseFromInput(url, settings.value)
                         val assets = media.toSelectableAssets()
-                        if (assets.size > 1 || (assets.size == 1 && assets[0].kind == com.snsvideo.app.model.AssetKind.LIVE_PHOTO)) {
-                            videoDownloader.enqueueBatchAssets(media, assets, media.title, settings.value)
-                        } else {
-                            val stream = media.streams.firstOrNull { !it.isAudioOnly } ?: media.streams.firstOrNull()
-                            if (stream != null) {
-                                videoDownloader.enqueueStream(media, stream, media.title, settings.value)
+                        when {
+                            assets.size > 1 || (assets.size == 1 && assets[0].kind == com.snsvideo.app.model.AssetKind.LIVE_PHOTO) -> {
+                                videoDownloader.enqueueBatchAssets(media, assets, media.title, settings.value)
+                            }
+                            media.mediaType == com.snsvideo.app.model.MediaType.GIF ||
+                                (assets.size == 1 && assets[0].kind == com.snsvideo.app.model.AssetKind.GIF) -> {
+                                val stream = media.streams.firstOrNull { it.isGif }
+                                    ?: media.streams.firstOrNull { !it.isAudioOnly }
+                                    ?: media.streams.firstOrNull()
+                                if (stream != null) {
+                                    videoDownloader.enqueueGifStream(
+                                        media = media,
+                                        stream = stream,
+                                        customTitle = media.title,
+                                        saveAsTrueGif = settings.value.saveXAnimatedGifAsGif,
+                                        settings = settings.value
+                                    )
+                                }
+                            }
+                            else -> {
+                                val stream = media.streams.firstOrNull { !it.isAudioOnly } ?: media.streams.firstOrNull()
+                                if (stream != null) {
+                                    videoDownloader.enqueueStream(media, stream, media.title, settings.value)
+                                }
                             }
                         }
                         successCount++

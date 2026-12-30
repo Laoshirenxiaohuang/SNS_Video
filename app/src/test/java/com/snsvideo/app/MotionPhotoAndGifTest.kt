@@ -2,19 +2,27 @@ package com.snsvideo.app
 
 import com.snsvideo.app.media.GifEncoder
 import com.snsvideo.app.media.GifFrame
+import com.snsvideo.app.media.GifStreamEncoder
 import com.snsvideo.app.media.MotionPhotoMuxer
+import com.snsvideo.app.media.VideoToGifConverter
 import com.snsvideo.app.model.AssetKind
 import com.snsvideo.app.model.MediaType
+import com.snsvideo.app.model.Platform
 import com.snsvideo.app.model.toSelectableAssets
 import com.snsvideo.app.parser.DouyinParser
+import com.snsvideo.app.parser.PlatformDetector
 import com.snsvideo.app.parser.WeiboParser
 import com.snsvideo.app.parser.XTwitterParser
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
 
 class MotionPhotoAndGifTest {
 
@@ -159,5 +167,220 @@ class MotionPhotoAndGifTest {
         assertEquals(AssetKind.LIVE_PHOTO, wbAssets[0].kind)
         assertEquals("https://f.video.weibocdn.com/p1.mov", wbAssets[0].imageItem!!.liveVideoUrl)
         assertEquals(AssetKind.IMAGE, wbAssets[1].kind)
+    }
+
+    @Test
+    fun xTwitterLiveFxJsonDeduplicatesGifAndPreservesDimensionsAndHeaders() {
+        val raw = """
+            {
+              "code": 200,
+              "tweet": {
+                "text": "Live GIF test",
+                "author": { "name": "Roro" },
+                "media": {
+                  "all": [
+                    {
+                      "id": "2031318650284630016",
+                      "url": "https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4",
+                      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/HDCxjM_XYAAG6nY.jpg",
+                      "duration": 0,
+                      "width": 164,
+                      "height": 206,
+                      "format": "video/mp4",
+                      "type": "gif",
+                      "formats": [
+                        { "url": "https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4", "bitrate": 0, "container": "mp4", "codec": "h264" }
+                      ],
+                      "variants": [
+                        { "url": "https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4", "bitrate": 0, "content_type": "video/mp4" }
+                      ]
+                    }
+                  ],
+                  "videos": [
+                    {
+                      "id": "2031318650284630016",
+                      "url": "https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4",
+                      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/HDCxjM_XYAAG6nY.jpg",
+                      "duration": 0,
+                      "width": 164,
+                      "height": 206,
+                      "format": "video/mp4",
+                      "type": "gif",
+                      "formats": [
+                        { "url": "https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4", "bitrate": 0, "container": "mp4", "codec": "h264" }
+                      ],
+                      "variants": [
+                        { "url": "https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4", "bitrate": 0, "content_type": "video/mp4" }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val media = XTwitterParser.parseFxTwitterJson(
+            raw,
+            "https://x.com/RoRoFli/status/2031318660011188567",
+            "https://x.com/RoRoFli/status/2031318660011188567",
+            "2031318660011188567"
+        )
+        assertNotNull(media)
+        assertEquals(MediaType.GIF, media!!.mediaType)
+        assertEquals(1, media.streams.size)
+        val s = media.streams.first()
+        assertTrue(s.isGif)
+        assertEquals(164, s.width)
+        assertEquals(206, s.height)
+        assertTrue(s.headers.isNotEmpty())
+        assertFalse(s.label.contains("视频2"))
+        assertTrue(media.coverHeaders.isNotEmpty())
+    }
+
+    @Test
+    fun xTwitterParsersSupportQuoteTweetGifFallback() {
+        val fxQuote = """
+            {
+              "code": 200,
+              "tweet": {
+                "text": "Quoting a GIF",
+                "author": { "name": "Quoter" },
+                "quote": {
+                  "text": "Original GIF",
+                  "media": {
+                    "videos": [
+                      {
+                        "id": "q1",
+                        "type": "gif",
+                        "url": "https://video.twimg.com/tweet_video/QuoteGif.mp4",
+                        "width": 320,
+                        "height": 240
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val fxMedia = XTwitterParser.parseFxTwitterJson(fxQuote, "https://x.com/a/status/10", "https://x.com/a/status/10", "10")
+        assertNotNull(fxMedia)
+        assertEquals(MediaType.GIF, fxMedia!!.mediaType)
+        assertEquals("https://video.twimg.com/tweet_video/QuoteGif.mp4", fxMedia.streams.first().url)
+
+        val vxQuote = """
+            {
+              "text": "Quoting vx GIF",
+              "user_name": "VxQuoter",
+              "media_extended": [],
+              "qrt": {
+                "text": "Inner",
+                "media_extended": [
+                  {
+                    "type": "gif",
+                    "url": "https://video.twimg.com/tweet_video/VxQuoteGif.mp4",
+                    "size": { "width": 200, "height": 200 }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val vxMedia = XTwitterParser.parseVxTwitterJson(vxQuote, "https://x.com/a/status/11", "https://x.com/a/status/11", "11")
+        assertNotNull(vxMedia)
+        assertEquals(MediaType.GIF, vxMedia!!.mediaType)
+        assertTrue(vxMedia.streams.first().isGif)
+
+        val synQuote = """
+            {
+              "text": "Quoting syn GIF",
+              "user": { "name": "SynQuoter" },
+              "quoted_tweet": {
+                "mediaDetails": [
+                  {
+                    "type": "animated_gif",
+                    "media_url_https": "https://pbs.twimg.com/tweet_video_thumb/SynQ.jpg",
+                    "video_info": {
+                      "variants": [
+                        { "content_type": "video/mp4", "bitrate": 0, "url": "https://video.twimg.com/tweet_video/SynQ.mp4" }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val synMedia = XTwitterParser.parseSyndicationJson(synQuote, "https://x.com/a/status/12", "https://x.com/a/status/12", "12")
+        assertNotNull(synMedia)
+        assertEquals(MediaType.GIF, synMedia!!.mediaType)
+        assertTrue(synMedia.streams.first().isGif)
+    }
+
+    @Test
+    fun platformDetectorRecognizesFixvxAndDirectTwimgGif() {
+        assertEquals(Platform.X_TWITTER, PlatformDetector.detect("https://fixvx.com/user/status/123456789"))
+        assertEquals(Platform.X_TWITTER, PlatformDetector.detect("https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4"))
+        assertTrue(XTwitterParser.isDirectTwitterGifUrl("https://video.twimg.com/tweet_video/HDCxjM_XYAAG6nY.mp4"))
+        assertTrue(XTwitterParser.isDirectTwitterGifUrl("https://pbs.twimg.com/media/abc.gif?format=gif"))
+    }
+
+    @Test
+    fun gifEncoderAndStreamEncoderHighEntropy164x206ReadableByImageIO() {
+        val w = 164
+        val h = 206
+        fun buildFrame(seed: Int): IntArray {
+            val arr = IntArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val r = (x * 3 + y * 5 + seed * 37 + (x xor y)) and 0xFF
+                    val g = (x * 7 + y * 2 + seed * 71 + (x * y)) and 0xFF
+                    val b = (x * 11 + y * 13 + seed * 19 + (x + y * 3)) and 0xFF
+                    arr[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            return arr
+        }
+        val frames = (0..2).map { GifFrame(w, h, buildFrame(it), 80) }
+
+        val imageIoClass = Class.forName("javax.imageio.ImageIO")
+        val readMethod = imageIoClass.getMethod("read", InputStream::class.java)
+
+        listOf(false, true).forEach { useDither ->
+            val out = ByteArrayOutputStream()
+            GifEncoder.encode(frames, out, dither = useDither)
+            val bytes = out.toByteArray()
+            val decoded = readMethod.invoke(null, ByteArrayInputStream(bytes))
+            assertNotNull("ImageIO failed to decode GifEncoder output (dither=$useDither)", decoded)
+            val decW = decoded!!.javaClass.getMethod("getWidth").invoke(decoded) as Int
+            val decH = decoded.javaClass.getMethod("getHeight").invoke(decoded) as Int
+            assertEquals(w, decW)
+            assertEquals(h, decH)
+
+            val streamOut = ByteArrayOutputStream()
+            val streamEnc = GifStreamEncoder(streamOut, w, h, dither = useDither)
+            streamEnc.writeHeader()
+            frames.forEach { streamEnc.addFrame(it.argbPixels, it.delayMs) }
+            streamEnc.finish()
+            val streamBytes = streamOut.toByteArray()
+            val streamDecoded = readMethod.invoke(null, ByteArrayInputStream(streamBytes))
+            assertNotNull("ImageIO failed to decode GifStreamEncoder output (dither=$useDither)", streamDecoded)
+            val sDecW = streamDecoded!!.javaClass.getMethod("getWidth").invoke(streamDecoded) as Int
+            val sDecH = streamDecoded.javaClass.getMethod("getHeight").invoke(streamDecoded) as Int
+            assertEquals(w, sDecW)
+            assertEquals(h, sDecH)
+            assertArrayEquals(bytes, streamBytes)
+        }
+    }
+
+    @Test
+    fun videoToGifConverterDetectsGifMagicHeader() {
+        val tempGif = File.createTempFile("magic_test_", ".tmp")
+        val tempMp4 = File.createTempFile("magic_test_", ".mp4")
+        try {
+            tempGif.writeBytes("GIF89a\u0001\u0000\u0001\u0000".toByteArray(Charsets.ISO_8859_1))
+            tempMp4.writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte()))
+            assertTrue(VideoToGifConverter.isGifFile(tempGif))
+            assertFalse(VideoToGifConverter.isGifFile(tempMp4))
+        } finally {
+            tempGif.delete()
+            tempMp4.delete()
+        }
     }
 }

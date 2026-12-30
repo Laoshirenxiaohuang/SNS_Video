@@ -153,11 +153,18 @@ class VideoDownloader(
         }
         updateMaxConcurrent(settings.maxConcurrentDownloads)
         val taskId = UUID.randomUUID().toString()
+        val formattedTitle = formatDownloadFilename(
+            template = settings.filenameTemplate,
+            title = customTitle.ifBlank { media.title },
+            author = media.author,
+            platform = media.platform,
+            id = media.id
+        )
         val task = DownloadTask(
             id = taskId,
             mediaId = "${media.id}_gif",
             platform = media.platform,
-            title = customTitle.ifBlank { media.title },
+            title = formattedTitle,
             qualityLabel = "真 GIF 动图",
             coverUrl = media.coverUrl,
             coverHeaders = media.coverHeaders,
@@ -325,13 +332,13 @@ class VideoDownloader(
                             currentItemStatus = null
                         )
                     }
-                } catch (e: Exception) {
+                } catch (t: Throwable) {
                     updateTask(task.id) {
                         it.copy(
                             status = DownloadStatus.FAILED,
                             speedBytesPerSec = 0L,
                             currentItemStatus = null,
-                            errorMessage = e.message ?: "下载失败"
+                            errorMessage = t.message ?: t.javaClass.simpleName
                         )
                     }
                 } finally {
@@ -348,6 +355,7 @@ class VideoDownloader(
         author: String
     ) {
         val tempMp4 = File(context.cacheDir, "gif_${task.id}.mp4")
+        val tempGif = File(context.cacheDir, "gif_out_${task.id}_${System.nanoTime()}.gif")
         val safeBase = sanitizeFileName(task.title, maxLength = 60)
         val fileName = "${safeBase}_${System.currentTimeMillis() % 100000}.gif"
         try {
@@ -358,21 +366,33 @@ class VideoDownloader(
                 }
             }
 
-            updateTask(task.id) { it.copy(currentItemStatus = "正在编码为真 GIF 动图…") }
-            val maxGifBytes = if (settings.gifWechatOptimize) 4_800_000L else 0L
-            val saved = writeToMediaStore(fileName, "image/gif", platformSubfolder(task.platform, settings)) { out ->
-                val countingOut = CountingOutputStream(out)
-                VideoToGifConverter.convertMp4ToGif(
-                    mp4File = tempMp4,
-                    outputStream = countingOut,
-                    maxFileSizeBytes = maxGifBytes,
-                    onProgress = { pct ->
-                        updateTask(task.id) {
-                            it.copy(currentItemStatus = "正在编码真 GIF 动图 ${(pct * 100).toInt()}%")
+            if (VideoToGifConverter.isGifFile(tempMp4)) {
+                tempMp4.inputStream().use { input ->
+                    FileOutputStream(tempGif).use { out -> input.copyTo(out) }
+                }
+            } else {
+                updateTask(task.id) { it.copy(currentItemStatus = "正在编码为真 GIF 动图…") }
+                val maxGifBytes = if (settings.gifWechatOptimize) 4_800_000L else 0L
+                FileOutputStream(tempGif).use { out ->
+                    VideoToGifConverter.convertMp4ToGif(
+                        mp4File = tempMp4,
+                        outputStream = out,
+                        maxFileSizeBytes = maxGifBytes,
+                        onProgress = { pct ->
+                            updateTask(task.id) {
+                                it.copy(currentItemStatus = "正在编码真 GIF 动图 ${(pct * 100).toInt()}%")
+                            }
                         }
-                    }
-                )
-                countingOut.bytesWritten
+                    )
+                }
+            }
+
+            if (!tempGif.exists() || tempGif.length() <= 0L) {
+                throw IllegalStateException("GIF 编码结果为空")
+            }
+
+            val saved = writeToMediaStore(fileName, "image/gif", platformSubfolder(task.platform, settings)) { out ->
+                tempGif.inputStream().use { it.copyTo(out) }
             }
 
             updateTask(task.id) {
@@ -408,6 +428,7 @@ class VideoDownloader(
             )
         } finally {
             runCatching { tempMp4.delete() }
+            runCatching { tempGif.delete() }
         }
     }
 
@@ -509,20 +530,32 @@ class VideoDownloader(
                 AssetKind.GIF -> {
                     val stream = asset.stream ?: return@forEachIndexed
                     val tempMp4 = File(context.cacheDir, "batch_gif_${task.id}_$seq.mp4")
+                    val tempGif = File(context.cacheDir, "batch_gif_out_${task.id}_${seq}_${System.nanoTime()}.gif")
                     try {
                         updateTask(task.id) {
                             it.copy(currentItemStatus = "[$seq/$totalCount] 正在下载 GIF…")
                         }
                         downloadUrlToFile(stream.url, stream.headers, settings, tempMp4)
-                        if (settings.saveXAnimatedGifAsGif) {
-                            updateTask(task.id) {
-                                it.copy(currentItemStatus = "[$seq/$totalCount] 正在编码真 GIF 动图…")
+                        val isAlreadyGif = VideoToGifConverter.isGifFile(tempMp4)
+                        if (settings.saveXAnimatedGifAsGif || isAlreadyGif) {
+                            if (isAlreadyGif) {
+                                tempMp4.inputStream().use { input ->
+                                    FileOutputStream(tempGif).use { out -> input.copyTo(out) }
+                                }
+                            } else {
+                                updateTask(task.id) {
+                                    it.copy(currentItemStatus = "[$seq/$totalCount] 正在编码真 GIF 动图…")
+                                }
+                                val maxGifBytes = if (settings.gifWechatOptimize) 4_800_000L else 0L
+                                FileOutputStream(tempGif).use { out ->
+                                    VideoToGifConverter.convertMp4ToGif(tempMp4, out, maxFileSizeBytes = maxGifBytes)
+                                }
                             }
-                            val maxGifBytes = if (settings.gifWechatOptimize) 4_800_000L else 0L
+                            if (!tempGif.exists() || tempGif.length() <= 0L) {
+                                throw IllegalStateException("GIF 编码结果为空")
+                            }
                             val saved = writeToMediaStore("${safeBase}_${seq}.gif", "image/gif", platformSubfolder(task.platform, settings)) { out ->
-                                val cout = CountingOutputStream(out)
-                                VideoToGifConverter.convertMp4ToGif(tempMp4, cout, maxFileSizeBytes = maxGifBytes)
-                                cout.bytesWritten
+                                tempGif.inputStream().use { it.copyTo(out) }
                             }
                             totalWritten += saved.bytesWritten
                             lastUri = saved.uri
@@ -539,6 +572,7 @@ class VideoDownloader(
                         }
                     } finally {
                         runCatching { tempMp4.delete() }
+                        runCatching { tempGif.delete() }
                     }
                 }
 

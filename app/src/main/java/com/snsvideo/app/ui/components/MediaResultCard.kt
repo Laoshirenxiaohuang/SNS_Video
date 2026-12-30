@@ -1,5 +1,11 @@
 package com.snsvideo.app.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,10 +33,12 @@ import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.GifBox
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.MotionPhotosOn
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material3.Button
@@ -39,6 +47,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -47,10 +56,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -249,96 +262,248 @@ fun MediaResultCard(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Bilibili multi-P episode selector
+                // Bilibili multi-P episode selector (collapsible when > 4 episodes)
                 if (media.pages.size > 1) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
+                    val canCollapsePages = media.pages.size > 4
+                    var pagesExpanded by remember(media.id) { mutableStateOf(!canCollapsePages) }
+                    val pagesChevronRotation by animateFloatAsState(
+                        targetValue = if (pagesExpanded) 180f else 0f,
+                        label = "pagesChevron"
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = canCollapsePages) { pagesExpanded = !pagesExpanded }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(
-                                    Icons.AutoMirrored.Outlined.PlaylistPlay,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = "分 P 选集（共 ${media.pages.size} 集）",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                            TextButton(
-                                onClick = onDownloadAllBiliPages,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text("全部入队", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            media.pages.take(20).forEach { p ->
-                                val isCurrent = media.title.contains("[P${p.index} ")
-                                FilterChip(
-                                    selected = isCurrent,
-                                    onClick = { onSelectBiliPage(p) },
-                                    label = {
-                                        Text(
-                                            text = "P${p.index} ${p.title}",
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "分 P 选集（共 ${media.pages.size} 集）",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = onDownloadAllBiliPages,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("全部入队", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    if (canCollapsePages) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.ExpandMore,
+                                            contentDescription = if (pagesExpanded) "收起" else "展开",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .rotate(pagesChevronRotation)
                                         )
-                                    },
-                                    shape = RoundedCornerShape(10.dp)
-                                )
+                                    }
+                                }
+                            }
+                            AnimatedVisibility(
+                                visible = pagesExpanded || !canCollapsePages,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut()
+                            ) {
+                                Column {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        media.pages.take(20).forEach { p ->
+                                            val isCurrent = media.title.contains("[P${p.index} ")
+                                            FilterChip(
+                                                selected = isCurrent,
+                                                onClick = { onSelectBiliPage(p) },
+                                                label = {
+                                                    Text(
+                                                        text = "P${p.index} ${p.title}",
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // Stream quality selector chips (for normal single video/audio or X GIF)
+                // Stream quality selector (collapsible panel, collapsed by default)
                 if (media.streams.isNotEmpty() && !hasMultiGrid && !isSingleLivePhoto) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "选择画质 / 格式",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            media.streams.forEach { stream ->
-                                val isSelected = stream.id == selectedStream?.id
-                                FilterChip(
-                                    selected = isSelected,
-                                    onClick = { onSelectStream(stream.id) },
-                                    label = {
-                                        val sizeSuffix = stream.sizeBytes?.takeIf { it > 0 }
-                                            ?.let { " · ${formatFileSize(it)}" }.orEmpty()
-                                        Text(stream.label + sizeSuffix)
+                    val canExpandStreams = media.streams.size > 1
+                    var streamOptionsExpanded by remember(media.id) { mutableStateOf(false) }
+                    val streamChevronRotation by animateFloatAsState(
+                        targetValue = if (streamOptionsExpanded) 180f else 0f,
+                        label = "streamChevron"
+                    )
+                    val selectedSummary = selectedStream?.let { s ->
+                        val extra = when {
+                            s.sizeBytes != null && s.sizeBytes > 0L -> " · ${formatFileSize(s.sizeBytes)}"
+                            s.bitrate > 0L -> " · ${s.bitrate / 1000} kbps"
+                            else -> ""
+                        }
+                        s.label + extra
+                    }.orEmpty()
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = canExpandStreams) {
+                                        streamOptionsExpanded = !streamOptionsExpanded
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = when {
+                                        selectedStream?.isAudioOnly == true -> Icons.Outlined.AudioFile
+                                        selectedStream?.isGif == true -> Icons.Outlined.GifBox
+                                        canExpandStreams -> Icons.Outlined.Tune
+                                        selectedStream?.watermarkFree == true -> Icons.Outlined.Verified
+                                        else -> Icons.Outlined.PlayArrow
                                     },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = when {
-                                                stream.isAudioOnly -> Icons.Outlined.AudioFile
-                                                stream.isGif -> Icons.Outlined.GifBox
-                                                stream.watermarkFree -> Icons.Outlined.Verified
-                                                else -> Icons.Outlined.PlayArrow
-                                            },
-                                            contentDescription = null,
-                                            modifier = Modifier.size(FilterChipDefaults.IconSize)
-                                        )
-                                    },
-                                    shape = RoundedCornerShape(12.dp)
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
                                 )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "画质 / 保存选项",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        if (canExpandStreams) {
+                                            StatusTag(
+                                                text = "共 ${media.streams.size} 项",
+                                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "当前：$selectedSummary",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (canExpandStreams) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (streamOptionsExpanded) "收起" else "展开",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Outlined.ExpandMore,
+                                            contentDescription = if (streamOptionsExpanded) "收起" else "展开",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .rotate(streamChevronRotation)
+                                        )
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = streamOptionsExpanded && canExpandStreams,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut()
+                            ) {
+                                Column {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        media.streams.forEach { stream ->
+                                            val isSelected = stream.id == selectedStream?.id
+                                            FilterChip(
+                                                selected = isSelected,
+                                                onClick = { onSelectStream(stream.id) },
+                                                label = {
+                                                    val suffix = when {
+                                                        stream.sizeBytes != null && stream.sizeBytes > 0L ->
+                                                            " · ${formatFileSize(stream.sizeBytes)}"
+                                                        stream.bitrate > 0L ->
+                                                            " · ${stream.bitrate / 1000} kbps"
+                                                        else -> ""
+                                                    }
+                                                    Text(stream.label + suffix)
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = when {
+                                                            stream.isAudioOnly -> Icons.Outlined.AudioFile
+                                                            stream.isGif -> Icons.Outlined.GifBox
+                                                            stream.watermarkFree -> Icons.Outlined.Verified
+                                                            else -> Icons.Outlined.PlayArrow
+                                                        },
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(FilterChipDefaults.IconSize)
+                                                    )
+                                                },
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -557,56 +722,138 @@ fun MediaResultCard(
                     }
                 }
 
-                // Secondary utility actions
+                // Secondary utility actions (collapsible panel)
                 val copyTarget = selectedStream?.url ?: media.images.firstOrNull()?.url
+                val canCopyUrl = !copyTarget.isNullOrBlank()
+                val canCopyCaption = media.title.isNotBlank()
                 val canExtractAudio = media.streams.any { !it.isAudioOnly } && media.streams.none { it.isAudioOnly }
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (!copyTarget.isNullOrBlank()) {
-                        OutlinedButton(
-                            onClick = { onCopyDirectUrl(copyTarget) },
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("复制直链", maxLines = 1)
-                        }
-                    }
-                    if (media.title.isNotBlank()) {
-                        OutlinedButton(
-                            onClick = onCopyCaption,
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("复制文案", maxLines = 1)
-                        }
-                    }
-                    if (canExtractAudio) {
-                        OutlinedButton(
-                            onClick = onExtractAudio,
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Outlined.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("提取音频", maxLines = 1)
-                        }
-                    }
-                    if (!media.coverUrl.isNullOrBlank() && media.mediaType != MediaType.IMAGE_GALLERY) {
-                        OutlinedButton(
-                            onClick = onSaveCover,
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("保存封面", maxLines = 1)
+                val canSaveCover = !media.coverUrl.isNullOrBlank() && media.mediaType != MediaType.IMAGE_GALLERY
+                val toolLabels = buildList {
+                    if (canCopyUrl) add("直链")
+                    if (canCopyCaption) add("文案")
+                    if (canExtractAudio) add("提取音频")
+                    if (canSaveCover) add("封面")
+                }
+
+                if (toolLabels.isNotEmpty()) {
+                    var extraToolsExpanded by remember(media.id) { mutableStateOf(false) }
+                    val toolsChevronRotation by animateFloatAsState(
+                        targetValue = if (extraToolsExpanded) 180f else 0f,
+                        label = "toolsChevron"
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { extraToolsExpanded = !extraToolsExpanded }
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "更多保存选项",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = toolLabels.joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = if (extraToolsExpanded) "收起" else "展开",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Outlined.ExpandMore,
+                                        contentDescription = if (extraToolsExpanded) "收起" else "展开",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .rotate(toolsChevronRotation)
+                                    )
+                                }
+                            }
+                            AnimatedVisibility(
+                                visible = extraToolsExpanded,
+                                enter = expandVertically() + fadeIn(),
+                                exit = shrinkVertically() + fadeOut()
+                            ) {
+                                Column {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (canCopyUrl) {
+                                            OutlinedButton(
+                                                onClick = { onCopyDirectUrl(copyTarget!!) },
+                                                shape = RoundedCornerShape(14.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text("复制直链", maxLines = 1)
+                                            }
+                                        }
+                                        if (canCopyCaption) {
+                                            OutlinedButton(
+                                                onClick = onCopyCaption,
+                                                shape = RoundedCornerShape(14.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text("复制文案", maxLines = 1)
+                                            }
+                                        }
+                                        if (canExtractAudio) {
+                                            OutlinedButton(
+                                                onClick = onExtractAudio,
+                                                shape = RoundedCornerShape(14.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text("提取音频", maxLines = 1)
+                                            }
+                                        }
+                                        if (canSaveCover) {
+                                            OutlinedButton(
+                                                onClick = onSaveCover,
+                                                shape = RoundedCornerShape(14.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                            ) {
+                                                Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text("保存封面", maxLines = 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
