@@ -126,6 +126,16 @@ class XTwitterParser(
                 (lower.contains("twimg.com/") && path.endsWith(".gif"))
         }
 
+        fun deriveTweetVideoThumb(url: String): String? {
+            if (url.contains("/tweet_video/", ignoreCase = true) && url.contains(".mp4", ignoreCase = true)) {
+                return url
+                    .replace("video.twimg.com/tweet_video/", "pbs.twimg.com/tweet_video_thumb/", ignoreCase = true)
+                    .substringBefore("?")
+                    .replace(Regex("""\.mp4$""", RegexOption.IGNORE_CASE), ".jpg")
+            }
+            return null
+        }
+
         private fun buildDirectGifMedia(
             sourceUrl: String,
             resolvedUrl: String,
@@ -135,12 +145,7 @@ class XTwitterParser(
                 mediaUrl.hashCode().toString()
             }
             val isRealGif = mediaUrl.substringBefore("?").endsWith(".gif", ignoreCase = true)
-            val thumbUrl = if (mediaUrl.contains("/tweet_video/", ignoreCase = true) && mediaUrl.contains(".mp4", ignoreCase = true)) {
-                mediaUrl
-                    .replace("video.twimg.com/tweet_video/", "pbs.twimg.com/tweet_video_thumb/", ignoreCase = true)
-                    .substringBefore("?")
-                    .replace(Regex("""\.mp4$""", RegexOption.IGNORE_CASE), ".jpg")
-            } else null
+            val thumbUrl = deriveTweetVideoThumb(mediaUrl)
             return ParsedMedia(
                 id = "x_gif_$idSeed",
                 platform = Platform.X_TWITTER,
@@ -161,7 +166,9 @@ class XTwitterParser(
                         mimeType = if (isRealGif) "image/gif" else "video/mp4",
                         isGif = true,
                         watermarkFree = true,
-                        headers = xMediaHeaders
+                        headers = xMediaHeaders,
+                        mediaIndex = 0,
+                        thumbnailUrl = thumbUrl
                     )
                 )
             )
@@ -259,7 +266,7 @@ class XTwitterParser(
                         val dur = videoInfo?.get("duration_millis").asLong() ?: 0L
                         if (dur > durationMs) durationMs = dur
                         val variants = videoInfo?.get("variants").asArr() ?: JsonArray(emptyList())
-                        extractMp4Variants(variants, idx, type == "animated_gif", streams)
+                        extractMp4Variants(variants, idx, type == "animated_gif", streams, thumbnailUrl = mediaThumb)
                     }
                     "photo" -> {
                         if (!mediaThumb.isNullOrBlank()) {
@@ -290,7 +297,7 @@ class XTwitterParser(
                 if (dur > durationMs) durationMs = dur
                 val variants = videoObj?.get("variants").asArr()
                 if (variants != null) {
-                    extractMp4Variants(variants, 0, false, streams)
+                    extractMp4Variants(variants, 0, false, streams, thumbnailUrl = poster)
                 }
             }
 
@@ -316,7 +323,11 @@ class XTwitterParser(
 
             val sortedStreams = streams
                 .distinctBy { it.url }
-                .sortedWith(compareByDescending<VideoStream> { it.height }.thenByDescending { it.bitrate })
+                .sortedWith(
+                    compareBy<VideoStream> { it.mediaIndex }
+                        .thenByDescending { it.height }
+                        .thenByDescending { it.bitrate }
+                )
 
             if (sortedStreams.isEmpty() && images.isEmpty()) return null
 
@@ -350,7 +361,8 @@ class XTwitterParser(
             variants: JsonArray,
             mediaIndex: Int,
             isGif: Boolean,
-            out: MutableList<VideoStream>
+            out: MutableList<VideoStream>,
+            thumbnailUrl: String? = null
         ) {
             variants.forEach { elem ->
                 val v = elem.asObj() ?: return@forEach
@@ -377,6 +389,7 @@ class XTwitterParser(
                 val prefix = if (mediaIndex > 0) "视频${mediaIndex + 1} · " else ""
                 val resSuffix = if (w > 0 && h > 0) " (${w}×${h})" else ""
                 val mime = if (url.substringBefore("?").endsWith(".gif", ignoreCase = true)) "image/gif" else "video/mp4"
+                val itemThumb = thumbnailUrl?.takeIf { it.isNotBlank() } ?: deriveTweetVideoThumb(url)
                 out.add(
                     VideoStream(
                         id = "x_${mediaIndex}_${h}_${bitrate}",
@@ -389,7 +402,9 @@ class XTwitterParser(
                         height = h,
                         isGif = isItemGif,
                         watermarkFree = true,
-                        headers = xMediaHeaders
+                        headers = xMediaHeaders,
+                        mediaIndex = mediaIndex,
+                        thumbnailUrl = itemThumb
                     )
                 )
             }
@@ -456,6 +471,7 @@ class XTwitterParser(
                                 else -> "高清 MP4"
                             }
                             val mime = if (url.substringBefore("?").endsWith(".gif", ignoreCase = true)) "image/gif" else "video/mp4"
+                            val itemThumb = thumb?.takeIf { it.isNotBlank() } ?: deriveTweetVideoThumb(url)
                             streams.add(
                                 VideoStream(
                                     id = "vx_${idx}_${h}",
@@ -467,7 +483,9 @@ class XTwitterParser(
                                     height = h,
                                     isGif = isGifItem,
                                     watermarkFree = true,
-                                    headers = xMediaHeaders
+                                    headers = xMediaHeaders,
+                                    mediaIndex = idx,
+                                    thumbnailUrl = itemThumb
                                 )
                             )
                         }
@@ -481,10 +499,18 @@ class XTwitterParser(
                 }
             }
 
-            if (streams.isEmpty() && images.isEmpty()) return null
+            val sortedStreams = streams
+                .distinctBy { it.url }
+                .sortedWith(
+                    compareBy<VideoStream> { it.mediaIndex }
+                        .thenByDescending { it.height }
+                        .thenByDescending { it.bitrate }
+                )
+
+            if (sortedStreams.isEmpty() && images.isEmpty()) return null
             val mediaType = when {
-                streams.isNotEmpty() && streams.all { it.isGif } -> MediaType.GIF
-                streams.isNotEmpty() -> MediaType.VIDEO
+                sortedStreams.isNotEmpty() && sortedStreams.all { it.isGif } -> MediaType.GIF
+                sortedStreams.isNotEmpty() -> MediaType.VIDEO
                 else -> MediaType.IMAGE_GALLERY
             }
 
@@ -500,7 +526,7 @@ class XTwitterParser(
                 coverHeaders = xMediaHeaders,
                 durationMs = durationMs,
                 mediaType = mediaType,
-                streams = streams,
+                streams = sortedStreams,
                 images = images
             )
         }
@@ -549,11 +575,16 @@ class XTwitterParser(
             var durationMs = 0L
 
             val seenVideoKeys = mutableSetOf<String>()
+            fun fxVideoDedupKey(obj: kotlinx.serialization.json.JsonObject): String? {
+                return obj["id"].asStr()?.takeIf { it.isNotBlank() }
+                    ?: obj["url"].asStr()?.takeIf { it.isNotBlank() }
+                    ?: obj["formats"].asArr()?.firstOrNull()?.asObj()?.get("url").asStr()?.takeIf { it.isNotBlank() }
+                    ?: obj["thumbnail_url"].asStr()?.takeIf { it.isNotBlank() }
+            }
             val videoElems = buildList {
                 mediaObj["videos"].asArr()?.forEach { elem ->
                     val obj = elem.asObj() ?: return@forEach
-                    val key = obj["id"].asStr()?.takeIf { it.isNotBlank() }
-                        ?: obj["url"].asStr()?.takeIf { it.isNotBlank() }
+                    val key = fxVideoDedupKey(obj)
                     if (key == null || seenVideoKeys.add(key)) {
                         add(elem)
                     }
@@ -562,8 +593,7 @@ class XTwitterParser(
                     val obj = elem.asObj() ?: return@forEach
                     val t = obj["type"].asStr().orEmpty()
                     if (t.equals("video", ignoreCase = true) || t.equals("gif", ignoreCase = true)) {
-                        val key = obj["id"].asStr()?.takeIf { it.isNotBlank() }
-                            ?: obj["url"].asStr()?.takeIf { it.isNotBlank() }
+                        val key = fxVideoDedupKey(obj)
                         if (key == null || seenVideoKeys.add(key)) {
                             add(elem)
                         }
@@ -582,7 +612,8 @@ class XTwitterParser(
                     rawDirectUrl.substringBefore("?").endsWith(".gif", ignoreCase = true)
 
                 val thumb = v["thumbnail_url"].asStr()
-                if (coverUrl == null && !thumb.isNullOrBlank()) coverUrl = thumb
+                val itemThumb = thumb?.takeIf { it.isNotBlank() } ?: deriveTweetVideoThumb(rawDirectUrl)
+                if (coverUrl == null && !itemThumb.isNullOrBlank()) coverUrl = itemThumb
                 val dur = ((v["duration"].asDouble() ?: v["duration"].asStr()?.toDoubleOrNull() ?: 0.0) * 1000).toLong()
                 if (dur > durationMs) durationMs = dur
 
@@ -621,7 +652,9 @@ class XTwitterParser(
                                 height = h,
                                 isGif = isFmtGif,
                                 watermarkFree = true,
-                                headers = xMediaHeaders
+                                headers = xMediaHeaders,
+                                mediaIndex = idx,
+                                thumbnailUrl = itemThumb ?: deriveTweetVideoThumb(url)
                             )
                         )
                     }
@@ -630,7 +663,7 @@ class XTwitterParser(
                 if (streams.size == beforeCount) {
                     val variants = v["variants"].asArr()
                     if (variants != null && variants.isNotEmpty()) {
-                        extractMp4Variants(variants, idx, isGifItem, streams)
+                        extractMp4Variants(variants, idx, isGifItem, streams, thumbnailUrl = itemThumb)
                     }
                 }
 
@@ -648,7 +681,9 @@ class XTwitterParser(
                             height = vH,
                             isGif = isGifItem,
                             watermarkFree = true,
-                            headers = xMediaHeaders
+                            headers = xMediaHeaders,
+                            mediaIndex = idx,
+                            thumbnailUrl = itemThumb
                         )
                     )
                 }
@@ -667,14 +702,17 @@ class XTwitterParser(
                 if (isGifPhoto) {
                     val gifUrl = transcodeUrl.ifBlank { rawPhotoUrl }
                     if (gifUrl.isNotBlank()) {
-                        if (coverUrl == null && rawPhotoUrl.isNotBlank() && rawPhotoUrl != gifUrl) {
-                            coverUrl = rawPhotoUrl
+                        val photoThumb = rawPhotoUrl.takeIf { it.isNotBlank() && it != gifUrl }
+                            ?: deriveTweetVideoThumb(gifUrl)
+                        if (coverUrl == null && !photoThumb.isNullOrBlank()) {
+                            coverUrl = photoThumb
                         }
                         val isRealGif = gifUrl.substringBefore("?").endsWith(".gif", ignoreCase = true)
+                        val photoMediaIdx = videoElems.size + idx
                         streams.add(
                             VideoStream(
                                 id = "fx_photo_gif_$idx",
-                                label = if (streams.isNotEmpty()) "视频${streams.size + 1} · GIF 动图" else "GIF 动图",
+                                label = if (photoMediaIdx > 0) "视频${photoMediaIdx + 1} · GIF 动图" else "GIF 动图",
                                 url = gifUrl,
                                 quality = if (isRealGif) "GIF" else "GIF 动图",
                                 mimeType = if (isRealGif) "image/gif" else "video/mp4",
@@ -682,7 +720,9 @@ class XTwitterParser(
                                 height = h,
                                 isGif = true,
                                 watermarkFree = true,
-                                headers = xMediaHeaders
+                                headers = xMediaHeaders,
+                                mediaIndex = photoMediaIdx,
+                                thumbnailUrl = photoThumb
                             )
                         )
                     }
@@ -701,7 +741,11 @@ class XTwitterParser(
             }
 
             val sorted = streams.distinctBy { it.url }
-                .sortedWith(compareByDescending<VideoStream> { it.height }.thenByDescending { it.bitrate })
+                .sortedWith(
+                    compareBy<VideoStream> { it.mediaIndex }
+                        .thenByDescending { it.height }
+                        .thenByDescending { it.bitrate }
+                )
 
             if (sorted.isEmpty() && images.isEmpty()) return null
             val mediaType = when {

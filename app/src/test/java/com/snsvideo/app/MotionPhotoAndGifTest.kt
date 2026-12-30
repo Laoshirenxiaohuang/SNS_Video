@@ -7,7 +7,9 @@ import com.snsvideo.app.media.MotionPhotoMuxer
 import com.snsvideo.app.media.VideoToGifConverter
 import com.snsvideo.app.model.AssetKind
 import com.snsvideo.app.model.MediaType
+import com.snsvideo.app.model.ParsedMedia
 import com.snsvideo.app.model.Platform
+import com.snsvideo.app.model.VideoStream
 import com.snsvideo.app.model.toSelectableAssets
 import com.snsvideo.app.parser.DouyinParser
 import com.snsvideo.app.parser.PlatformDetector
@@ -382,5 +384,245 @@ class MotionPhotoAndGifTest {
             tempGif.delete()
             tempMp4.delete()
         }
+    }
+
+    @Test
+    fun xTwitterMultiGifPreservesOrderAndDistinctThumbnailsAcrossAllParsers() {
+        val fxRaw = """
+            {
+              "code": 200,
+              "tweet": {
+                "text": "Three GIFs",
+                "author": { "name": "MultiGif" },
+                "media": {
+                  "videos": [
+                    {
+                      "id": "g1",
+                      "type": "gif",
+                      "url": "https://video.twimg.com/tweet_video/One.mp4",
+                      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/One.jpg",
+                      "width": 200,
+                      "height": 200,
+                      "formats": [{ "url": "https://video.twimg.com/tweet_video/One.mp4", "bitrate": 0, "container": "mp4" }]
+                    },
+                    {
+                      "id": "g2",
+                      "type": "gif",
+                      "url": "https://video.twimg.com/tweet_video/Two.mp4",
+                      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/Two.jpg",
+                      "width": 480,
+                      "height": 480,
+                      "formats": [{ "url": "https://video.twimg.com/tweet_video/Two.mp4", "bitrate": 0, "container": "mp4" }]
+                    },
+                    {
+                      "id": "g3",
+                      "type": "gif",
+                      "url": "https://video.twimg.com/tweet_video/Three.mp4",
+                      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/Three.jpg",
+                      "width": 300,
+                      "height": 300,
+                      "formats": [{ "url": "https://video.twimg.com/tweet_video/Three.mp4", "bitrate": 0, "container": "mp4" }]
+                    }
+                  ],
+                  "all": [
+                    { "id": "g1", "type": "gif", "url": "https://video.twimg.com/tweet_video/One.mp4" },
+                    { "id": "g2", "type": "gif", "url": "https://video.twimg.com/tweet_video/Two.mp4" },
+                    { "id": "g3", "type": "gif", "url": "https://video.twimg.com/tweet_video/Three.mp4" }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val vxRaw = """
+            {
+              "text": "Three GIFs",
+              "user_name": "MultiGif",
+              "media_extended": [
+                { "type": "gif", "url": "https://video.twimg.com/tweet_video/One.mp4", "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/One.jpg", "size": { "width": 200, "height": 200 } },
+                { "type": "gif", "url": "https://video.twimg.com/tweet_video/Two.mp4", "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/Two.jpg", "size": { "width": 480, "height": 480 } },
+                { "type": "gif", "url": "https://video.twimg.com/tweet_video/Three.mp4", "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/Three.jpg", "size": { "width": 300, "height": 300 } }
+              ]
+            }
+        """.trimIndent()
+
+        val synRaw = """
+            {
+              "text": "Three GIFs",
+              "user": { "name": "MultiGif" },
+              "mediaDetails": [
+                {
+                  "type": "animated_gif",
+                  "media_url_https": "https://pbs.twimg.com/tweet_video_thumb/One.jpg",
+                  "video_info": { "variants": [{ "content_type": "video/mp4", "bitrate": 0, "url": "https://video.twimg.com/tweet_video/One.mp4" }] }
+                },
+                {
+                  "type": "animated_gif",
+                  "media_url_https": "https://pbs.twimg.com/tweet_video_thumb/Two.jpg",
+                  "video_info": { "variants": [{ "content_type": "video/mp4", "bitrate": 0, "url": "https://video.twimg.com/tweet_video/Two.mp4" }] }
+                },
+                {
+                  "type": "animated_gif",
+                  "media_url_https": "https://pbs.twimg.com/tweet_video_thumb/Three.jpg",
+                  "video_info": { "variants": [{ "content_type": "video/mp4", "bitrate": 0, "url": "https://video.twimg.com/tweet_video/Three.mp4" }] }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsedList = listOf(
+            "fx" to XTwitterParser.parseFxTwitterJson(fxRaw, "https://x.com/u/status/99", "https://x.com/u/status/99", "99"),
+            "vx" to XTwitterParser.parseVxTwitterJson(vxRaw, "https://x.com/u/status/99", "https://x.com/u/status/99", "99"),
+            "syn" to XTwitterParser.parseSyndicationJson(synRaw, "https://x.com/u/status/99", "https://x.com/u/status/99", "99")
+        )
+
+        parsedList.forEach { (name, media) ->
+            assertNotNull("$name returned null", media)
+            assertEquals("$name mediaType", MediaType.GIF, media!!.mediaType)
+            assertEquals("$name streams count", 3, media.streams.size)
+            assertEquals("$name order", listOf(0, 1, 2), media.streams.map { it.mediaIndex })
+            assertEquals(
+                "$name stream urls",
+                listOf(
+                    "https://video.twimg.com/tweet_video/One.mp4",
+                    "https://video.twimg.com/tweet_video/Two.mp4",
+                    "https://video.twimg.com/tweet_video/Three.mp4"
+                ),
+                media.streams.map { it.url }
+            )
+            assertEquals(
+                "$name stream thumbs",
+                listOf(
+                    "https://pbs.twimg.com/tweet_video_thumb/One.jpg",
+                    "https://pbs.twimg.com/tweet_video_thumb/Two.jpg",
+                    "https://pbs.twimg.com/tweet_video_thumb/Three.jpg"
+                ),
+                media.streams.map { it.thumbnailUrl }
+            )
+
+            val assets = media.toSelectableAssets()
+            assertEquals("$name assets count", 3, assets.size)
+            assertEquals("$name labels", listOf("GIF 1", "GIF 2", "GIF 3"), assets.map { it.label })
+            assertTrue("$name all GIF kind", assets.all { it.kind == AssetKind.GIF })
+            assertEquals(
+                "$name asset stream urls",
+                listOf(
+                    "https://video.twimg.com/tweet_video/One.mp4",
+                    "https://video.twimg.com/tweet_video/Two.mp4",
+                    "https://video.twimg.com/tweet_video/Three.mp4"
+                ),
+                assets.map { it.stream?.url }
+            )
+            assertEquals(
+                "$name asset distinct thumbs",
+                listOf(
+                    "https://pbs.twimg.com/tweet_video_thumb/One.jpg",
+                    "https://pbs.twimg.com/tweet_video_thumb/Two.jpg",
+                    "https://pbs.twimg.com/tweet_video_thumb/Three.jpg"
+                ),
+                assets.map { it.thumbnailUrl }
+            )
+        }
+    }
+
+    @Test
+    fun toSelectableAssetsDoesNotCollapseMultipleGifsWithSameLabelAndDefaultMediaIndex() {
+        val media = ParsedMedia(
+            id = "x_dup_gif_label",
+            platform = Platform.X_TWITTER,
+            sourceUrl = "https://x.com/u/status/100",
+            resolvedUrl = "https://x.com/u/status/100",
+            title = "Two GIFs same label",
+            author = "Tester",
+            coverUrl = "https://pbs.twimg.com/tweet_video_thumb/A.jpg",
+            mediaType = MediaType.GIF,
+            streams = listOf(
+                VideoStream(
+                    id = "s1",
+                    label = "GIF 动图",
+                    url = "https://video.twimg.com/tweet_video/A.mp4",
+                    quality = "GIF",
+                    isGif = true,
+                    thumbnailUrl = "https://pbs.twimg.com/tweet_video_thumb/A.jpg"
+                ),
+                VideoStream(
+                    id = "s2",
+                    label = "GIF 动图",
+                    url = "https://video.twimg.com/tweet_video/B.mp4",
+                    quality = "GIF",
+                    isGif = true,
+                    thumbnailUrl = "https://pbs.twimg.com/tweet_video_thumb/B.jpg"
+                )
+            )
+        )
+
+        val assets = media.toSelectableAssets()
+        assertEquals(2, assets.size)
+        assertEquals(listOf("GIF 1", "GIF 2"), assets.map { it.label })
+        assertEquals(
+            listOf(
+                "https://video.twimg.com/tweet_video/A.mp4",
+                "https://video.twimg.com/tweet_video/B.mp4"
+            ),
+            assets.map { it.stream?.url }
+        )
+        assertEquals(
+            listOf(
+                "https://pbs.twimg.com/tweet_video_thumb/A.jpg",
+                "https://pbs.twimg.com/tweet_video_thumb/B.jpg"
+            ),
+            assets.map { it.thumbnailUrl }
+        )
+    }
+
+    @Test
+    fun xTwitterMixedPhotoAndTwoGifsProducesThreeAssetsWithDistinctThumbnails() {
+        val raw = """
+            {
+              "code": 200,
+              "tweet": {
+                "text": "1 photo + 2 gifs",
+                "author": { "name": "Mixer" },
+                "media": {
+                  "photos": [
+                    { "url": "https://pbs.twimg.com/media/Photo1.jpg", "width": 800, "height": 600 }
+                  ],
+                  "videos": [
+                    {
+                      "id": "mg1",
+                      "type": "gif",
+                      "url": "https://video.twimg.com/tweet_video/MG1.mp4",
+                      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/MG1.jpg",
+                      "width": 240,
+                      "height": 240
+                    },
+                    {
+                      "id": "mg2",
+                      "type": "gif",
+                      "url": "https://video.twimg.com/tweet_video/MG2.mp4",
+                      "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/MG2.jpg",
+                      "width": 320,
+                      "height": 320
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val media = XTwitterParser.parseFxTwitterJson(raw, "https://x.com/u/status/101", "https://x.com/u/status/101", "101")
+        assertNotNull(media)
+        val assets = media!!.toSelectableAssets()
+        assertEquals(3, assets.size)
+        assertEquals(listOf(AssetKind.IMAGE, AssetKind.GIF, AssetKind.GIF), assets.map { it.kind })
+        assertEquals(3, assets.map { it.thumbnailUrl }.distinct().size)
+        assertEquals(
+            listOf(
+                "https://pbs.twimg.com/media/Photo1.jpg?name=orig",
+                "https://pbs.twimg.com/tweet_video_thumb/MG1.jpg",
+                "https://pbs.twimg.com/tweet_video_thumb/MG2.jpg"
+            ),
+            assets.map { it.thumbnailUrl }
+        )
     }
 }

@@ -84,7 +84,9 @@ data class VideoStream(
     val isGif: Boolean = false,
     val watermarkFree: Boolean = true,
     val audioUrl: String? = null,
-    val headers: Map<String, String> = emptyMap()
+    val headers: Map<String, String> = emptyMap(),
+    val mediaIndex: Int = 0,
+    val thumbnailUrl: String? = null
 )
 
 @Serializable
@@ -163,13 +165,15 @@ fun ParsedMedia.toSelectableAssets(): List<MediaAsset> {
     }
 
     val nonLiveVideoStreams = streams.filter { !it.isAudioOnly && !it.id.contains("_live_") }
-    // Group distinct video items (e.g. X multi-video tweets labeled "视频2 · 720p")
+    val hasDistinctMediaIndices = nonLiveVideoStreams.map { it.mediaIndex }.distinct().size > 1
+    // Group distinct video items (e.g. X multi-video / multi-GIF tweets)
     val groupedVideos = linkedMapOf<String, VideoStream>()
     nonLiveVideoStreams.forEach { s ->
         val groupKey = when {
+            hasDistinctMediaIndices -> "media_${s.mediaIndex}"
             s.label.contains(" · ") -> s.label.substringBefore(" · ").trim()
+            s.isGif -> "gif_${s.url}"
             images.isNotEmpty() -> s.id
-            mediaType == MediaType.GIF || s.isGif -> "gif_0"
             else -> "video_0"
         }
         val existing = groupedVideos[groupKey]
@@ -189,8 +193,8 @@ fun ParsedMedia.toSelectableAssets(): List<MediaAsset> {
                     id = "vid_${idx}_${s.id}",
                     kind = kind,
                     label = if (groupedVideos.size > 1) "$baseLabel ${idx + 1}" else baseLabel,
-                    thumbnailUrl = coverUrl,
-                    thumbnailHeaders = coverHeaders,
+                    thumbnailUrl = s.thumbnailUrl?.takeIf { it.isNotBlank() } ?: coverUrl,
+                    thumbnailHeaders = s.headers.ifEmpty { coverHeaders },
                     stream = s
                 )
             )

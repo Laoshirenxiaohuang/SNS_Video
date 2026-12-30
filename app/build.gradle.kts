@@ -25,8 +25,8 @@ val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank
 val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
     ?: signingProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
 
-val resolvedVersionName = (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.1.2"
-val resolvedVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 10102
+val resolvedVersionName = (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.1.3"
+val resolvedVersionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull() ?: 10103
 
 android {
     namespace = "com.snsvideo.app"

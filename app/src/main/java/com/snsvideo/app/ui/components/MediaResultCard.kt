@@ -173,10 +173,12 @@ fun MediaResultCard(
                         .padding(12.dp)
                 )
 
+                val gifCount = selectableAssets.count { it.kind == AssetKind.GIF }
                 val badgeLabel = when {
                     isSingleLivePhoto -> "实况"
                     selectableAssets.any { it.kind == AssetKind.LIVE_PHOTO } ->
                         "含 ${selectableAssets.count { it.kind == AssetKind.LIVE_PHOTO }} 张实况"
+                    gifCount > 1 -> "$gifCount 张 GIF"
                     isSingleGif -> "GIF 动图"
                     else -> media.mediaType.label
                 }

@@ -361,19 +361,27 @@ class MainViewModel(
     }
 
     fun openLiveVideoPreview(asset: MediaAsset) {
-        val liveUrl = asset.imageItem?.liveVideoUrl?.takeIf { it.isNotBlank() } ?: return
-        val headers = asset.imageItem.liveVideoHeaders.ifEmpty { asset.imageItem.headers }
-        _imagePreviewRequest.value = null
-        _previewRequest.value = PreviewRequest(
-            title = asset.label,
-            stream = VideoStream(
-                id = "live_preview_${asset.id}",
-                label = "实况动态预览",
-                url = liveUrl,
-                quality = "Live",
-                headers = headers
+        val liveUrl = asset.imageItem?.liveVideoUrl?.takeIf { it.isNotBlank() }
+        if (liveUrl != null) {
+            val headers = asset.imageItem.liveVideoHeaders.ifEmpty { asset.imageItem.headers }
+            _imagePreviewRequest.value = null
+            _previewRequest.value = PreviewRequest(
+                title = asset.label,
+                stream = VideoStream(
+                    id = "live_preview_${asset.id}",
+                    label = "实况动态预览",
+                    url = liveUrl,
+                    quality = "Live",
+                    headers = headers
+                )
             )
-        )
+        } else if (asset.stream != null) {
+            _imagePreviewRequest.value = null
+            _previewRequest.value = PreviewRequest(
+                title = asset.label,
+                stream = asset.stream
+            )
+        }
     }
 
     fun extractAudioFromSelectedStream(media: ParsedMedia) {

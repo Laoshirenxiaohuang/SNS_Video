@@ -60,6 +60,9 @@ fun VideoPreviewDialog(
             .build()
             .apply {
                 setMediaItem(MediaItem.fromUri(request.stream.url))
+                if (request.stream.isGif) {
+                    repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
+                }
                 prepare()
                 playWhenReady = true
             }

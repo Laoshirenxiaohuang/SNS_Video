@@ -18,7 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.GifBox
 import androidx.compose.material.icons.outlined.MotionPhotosOn
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -200,6 +202,20 @@ fun ImagePreviewDialog(
                         Icon(Icons.Outlined.MotionPhotosOn, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(5.dp))
                         Text("播放实况")
+                    }
+                } else if ((currentAsset.kind == AssetKind.GIF || currentAsset.kind == AssetKind.VIDEO) && currentAsset.stream != null) {
+                    val isGifAsset = currentAsset.kind == AssetKind.GIF
+                    FilledTonalButton(
+                        onClick = { onPlayLiveVideo(currentAsset) },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isGifAsset) Icons.Outlined.GifBox else Icons.Outlined.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (isGifAsset) "播放动图" else "播放视频")
                     }
                 }
             }

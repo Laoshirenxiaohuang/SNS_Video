@@ -63,9 +63,11 @@ object WatermarkSanitizer {
                 sanitizeVideoUrl(platform, stream.url)
             }
             val cleanAudioUrl = stream.audioUrl?.takeIf { it.isNotBlank() }?.let { normalizeHttp(it) }
+            val cleanThumbUrl = stream.thumbnailUrl?.takeIf { it.isNotBlank() }?.let { sanitizeImageUrl(platform, it) }
             stream.copy(
                 url = cleanUrl,
                 audioUrl = cleanAudioUrl,
+                thumbnailUrl = cleanThumbUrl,
                 watermarkFree = true
             )
         }.distinctBy { "${it.url}|${it.audioUrl.orEmpty()}" }
