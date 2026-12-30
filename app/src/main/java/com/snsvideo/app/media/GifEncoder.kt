@@ -1,12 +1,20 @@
 package com.snsvideo.app.media
 
 import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.media.Image
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
 
 data class GifFrame(
     val width: Int,
@@ -459,6 +467,236 @@ object GifEncoder {
     }
 }
 
+internal object YuvToArgbConverter {
+
+    fun yuv420PlanesToScaledArgb(
+        yBytes: ByteArray,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uBytes: ByteArray,
+        uRowStride: Int,
+        uPixelStride: Int,
+        vBytes: ByteArray,
+        vRowStride: Int,
+        vPixelStride: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        rotationDegrees: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        outPixels: IntArray
+    ) {
+        if (cropWidth <= 0 || cropHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) return
+        if (yBytes.isEmpty() || uBytes.isEmpty() || vBytes.isEmpty()) return
+        val yMax = yBytes.size - 1
+        val uMax = uBytes.size - 1
+        val vMax = vBytes.size - 1
+        val rot = ((rotationDegrees % 360) + 360) % 360
+
+        for (dy in 0 until targetHeight) {
+            val outRow = dy * targetWidth
+            for (dx in 0 until targetWidth) {
+                val sx: Int
+                val sy: Int
+                when (rot) {
+                    90 -> {
+                        sx = (dy * cropWidth) / targetHeight
+                        sy = (cropHeight - 1) - ((dx * cropHeight) / targetWidth)
+                    }
+                    180 -> {
+                        sx = (cropWidth - 1) - ((dx * cropWidth) / targetWidth)
+                        sy = (cropHeight - 1) - ((dy * cropHeight) / targetHeight)
+                    }
+                    270 -> {
+                        sx = (cropWidth - 1) - ((dy * cropWidth) / targetHeight)
+                        sy = (dx * cropHeight) / targetWidth
+                    }
+                    else -> {
+                        sx = (dx * cropWidth) / targetWidth
+                        sy = (dy * cropHeight) / targetHeight
+                    }
+                }
+                val px = cropLeft + sx.coerceIn(0, cropWidth - 1)
+                val py = cropTop + sy.coerceIn(0, cropHeight - 1)
+                val uvX = px ushr 1
+                val uvY = py ushr 1
+
+                val yIdx = (py * yRowStride + px * yPixelStride).coerceIn(0, yMax)
+                val uIdx = (uvY * uRowStride + uvX * uPixelStride).coerceIn(0, uMax)
+                val vIdx = (uvY * vRowStride + uvX * vPixelStride).coerceIn(0, vMax)
+
+                outPixels[outRow + dx] = yuvToArgb(
+                    y = yBytes[yIdx].toInt() and 0xFF,
+                    u = uBytes[uIdx].toInt() and 0xFF,
+                    v = vBytes[vIdx].toInt() and 0xFF
+                )
+            }
+        }
+    }
+
+    fun yuv420ByteBuffersToScaledArgb(
+        yBuffer: ByteBuffer,
+        yOffset: Int,
+        yRowStride: Int,
+        yPixelStride: Int,
+        uBuffer: ByteBuffer,
+        uOffset: Int,
+        uRowStride: Int,
+        uPixelStride: Int,
+        vBuffer: ByteBuffer,
+        vOffset: Int,
+        vRowStride: Int,
+        vPixelStride: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        rotationDegrees: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        outPixels: IntArray
+    ) {
+        if (cropWidth <= 0 || cropHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) return
+        val yLimit = yBuffer.limit()
+        val uLimit = uBuffer.limit()
+        val vLimit = vBuffer.limit()
+        if (yOffset >= yLimit || uOffset >= uLimit || vOffset >= vLimit) return
+        val yMax = yLimit - 1
+        val uMax = uLimit - 1
+        val vMax = vLimit - 1
+        val rot = ((rotationDegrees % 360) + 360) % 360
+
+        for (dy in 0 until targetHeight) {
+            val outRow = dy * targetWidth
+            for (dx in 0 until targetWidth) {
+                val sx: Int
+                val sy: Int
+                when (rot) {
+                    90 -> {
+                        sx = (dy * cropWidth) / targetHeight
+                        sy = (cropHeight - 1) - ((dx * cropHeight) / targetWidth)
+                    }
+                    180 -> {
+                        sx = (cropWidth - 1) - ((dx * cropWidth) / targetWidth)
+                        sy = (cropHeight - 1) - ((dy * cropHeight) / targetHeight)
+                    }
+                    270 -> {
+                        sx = (cropWidth - 1) - ((dy * cropWidth) / targetHeight)
+                        sy = (dx * cropHeight) / targetWidth
+                    }
+                    else -> {
+                        sx = (dx * cropWidth) / targetWidth
+                        sy = (dy * cropHeight) / targetHeight
+                    }
+                }
+                val px = cropLeft + sx.coerceIn(0, cropWidth - 1)
+                val py = cropTop + sy.coerceIn(0, cropHeight - 1)
+                val uvX = px ushr 1
+                val uvY = py ushr 1
+
+                val yIdx = (yOffset + py * yRowStride + px * yPixelStride).coerceIn(yOffset, yMax)
+                val uIdx = (uOffset + uvY * uRowStride + uvX * uPixelStride).coerceIn(uOffset, uMax)
+                val vIdx = (vOffset + uvY * vRowStride + uvX * vPixelStride).coerceIn(vOffset, vMax)
+
+                outPixels[outRow + dx] = yuvToArgb(
+                    y = yBuffer.get(yIdx).toInt() and 0xFF,
+                    u = uBuffer.get(uIdx).toInt() and 0xFF,
+                    v = vBuffer.get(vIdx).toInt() and 0xFF
+                )
+            }
+        }
+    }
+
+    fun nv12OrI420BufferToScaledArgb(
+        buffer: ByteBuffer,
+        baseOffset: Int,
+        colorFormat: Int,
+        stride: Int,
+        sliceHeight: Int,
+        cropLeft: Int,
+        cropTop: Int,
+        cropWidth: Int,
+        cropHeight: Int,
+        rotationDegrees: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        outPixels: IntArray
+    ) {
+        val safeStride = if (stride > 0) stride else cropWidth
+        val safeSliceHeight = if (sliceHeight > 0) sliceHeight else cropHeight
+        val ySize = safeStride * safeSliceHeight
+        val isPlanar = colorFormat == 19 /* COLOR_FormatYUV420Planar */ ||
+            colorFormat == 20 /* COLOR_FormatYUV420PackedPlanar */
+
+        if (isPlanar) {
+            val uvRowStride = (safeStride + 1) ushr 1
+            val uvSliceHeight = (safeSliceHeight + 1) ushr 1
+            val uOffset = baseOffset + ySize
+            val vOffset = uOffset + uvRowStride * uvSliceHeight
+            yuv420ByteBuffersToScaledArgb(
+                yBuffer = buffer,
+                yOffset = baseOffset,
+                yRowStride = safeStride,
+                yPixelStride = 1,
+                uBuffer = buffer,
+                uOffset = uOffset,
+                uRowStride = uvRowStride,
+                uPixelStride = 1,
+                vBuffer = buffer,
+                vOffset = vOffset,
+                vRowStride = uvRowStride,
+                vPixelStride = 1,
+                cropLeft = cropLeft,
+                cropTop = cropTop,
+                cropWidth = cropWidth,
+                cropHeight = cropHeight,
+                rotationDegrees = rotationDegrees,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+                outPixels = outPixels
+            )
+        } else {
+            // NV12 / semi-planar layout (COLOR_FormatYUV420SemiPlanar=21, PackedSemiPlanar=39, QCOM, etc.)
+            val uOffset = baseOffset + ySize
+            val vOffset = uOffset + 1
+            yuv420ByteBuffersToScaledArgb(
+                yBuffer = buffer,
+                yOffset = baseOffset,
+                yRowStride = safeStride,
+                yPixelStride = 1,
+                uBuffer = buffer,
+                uOffset = uOffset,
+                uRowStride = safeStride,
+                uPixelStride = 2,
+                vBuffer = buffer,
+                vOffset = vOffset,
+                vRowStride = safeStride,
+                vPixelStride = 2,
+                cropLeft = cropLeft,
+                cropTop = cropTop,
+                cropWidth = cropWidth,
+                cropHeight = cropHeight,
+                rotationDegrees = rotationDegrees,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+                outPixels = outPixels
+            )
+        }
+    }
+
+    private fun yuvToArgb(y: Int, u: Int, v: Int): Int {
+        val c = (y - 16).coerceAtLeast(0)
+        val d = u - 128
+        val e = v - 128
+        val r = ((298 * c + 409 * e + 128) shr 8).coerceIn(0, 255)
+        val g = ((298 * c - 100 * d - 208 * e + 128) shr 8).coerceIn(0, 255)
+        val b = ((298 * c + 516 * d + 128) shr 8).coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+}
+
 object VideoToGifConverter {
 
     private class SizeLimitExceededException : RuntimeException()
@@ -598,9 +836,417 @@ object VideoToGifConverter {
         dither: Boolean,
         onProgress: (Float) -> Unit
     ) {
+        var lastError: Throwable? = null
+
+        // Engine 1: Linear MediaExtractor + Software MediaCodec (CDD-guaranteed across Android vendors)
+        val swFrames = try {
+            decodeWithMediaCodec(
+                mp4File = mp4File,
+                outputStream = outputStream,
+                maxSidePx = maxSidePx,
+                fps = fps,
+                maxDurationMs = maxDurationMs,
+                maxFrames = maxFrames,
+                dither = dither,
+                preferSoftware = true,
+                onProgress = onProgress
+            )
+        } catch (e: SizeLimitExceededException) {
+            throw e
+        } catch (t: Throwable) {
+            lastError = t
+            0
+        }
+        if (swFrames > 0) return
+
+        // Engine 2: Linear MediaExtractor + System Default (HW/SW) MediaCodec
+        val hwFrames = try {
+            decodeWithMediaCodec(
+                mp4File = mp4File,
+                outputStream = outputStream,
+                maxSidePx = maxSidePx,
+                fps = fps,
+                maxDurationMs = maxDurationMs,
+                maxFrames = maxFrames,
+                dither = dither,
+                preferSoftware = false,
+                onProgress = onProgress
+            )
+        } catch (e: SizeLimitExceededException) {
+            throw e
+        } catch (t: Throwable) {
+            lastError = t
+            0
+        }
+        if (hwFrames > 0) return
+
+        // Engine 3: MediaMetadataRetriever fallback (FD-first + multi-option seek + frame index)
+        val mmrFrames = try {
+            decodeWithMetadataRetriever(
+                mp4File = mp4File,
+                outputStream = outputStream,
+                maxSidePx = maxSidePx,
+                fps = fps,
+                maxDurationMs = maxDurationMs,
+                maxFrames = maxFrames,
+                dither = dither,
+                onProgress = onProgress
+            )
+        } catch (e: SizeLimitExceededException) {
+            throw e
+        } catch (t: Throwable) {
+            lastError = t
+            0
+        }
+        if (mmrFrames > 0) return
+
+        val errSuffix = lastError?.let { ", cause=${it.javaClass.simpleName}: ${it.message}" }.orEmpty()
+        throw IllegalStateException(
+            "无法从视频中提取有效帧以生成 GIF (size=${mp4File.length()}B, head=${fileHeadHex(mp4File)}$errSuffix)"
+        )
+    }
+
+    private fun computeEvenTargetSize(
+        origW: Int,
+        origH: Int,
+        rotation: Int,
+        maxSidePx: Int
+    ): Pair<Int, Int> {
+        val rot = ((rotation % 360) + 360) % 360
+        val (dispW, dispH) = if (rot == 90 || rot == 270) origH to origW else origW to origH
+        val safeW = dispW.coerceAtLeast(16)
+        val safeH = dispH.coerceAtLeast(16)
+        val scale = if (maxOf(safeW, safeH) > maxSidePx) {
+            maxSidePx.toFloat() / maxOf(safeW, safeH).toFloat()
+        } else 1f
+        val targetW = ((safeW * scale).toInt() and 1.inv()).coerceAtLeast(16)
+        val targetH = ((safeH * scale).toInt() and 1.inv()).coerceAtLeast(16)
+        return targetW to targetH
+    }
+
+    private fun findSoftwareDecoderName(mime: String): String? {
+        return runCatching {
+            val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            codecList.codecInfos.firstOrNull { info ->
+                if (info.isEncoder) return@firstOrNull false
+                if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) return@firstOrNull false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isSoftwareOnly
+                } else {
+                    val lower = info.name.lowercase()
+                    lower.startsWith("omx.google.") || lower.startsWith("c2.android.") || lower.contains(".sw.")
+                }
+            }?.name
+        }.getOrNull()
+    }
+
+    private fun decodeWithMediaCodec(
+        mp4File: File,
+        outputStream: OutputStream,
+        maxSidePx: Int,
+        fps: Int,
+        maxDurationMs: Long,
+        maxFrames: Int,
+        dither: Boolean,
+        preferSoftware: Boolean,
+        onProgress: (Float) -> Unit
+    ): Int {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            var opened = false
+            runCatching {
+                FileInputStream(mp4File).use { fis ->
+                    extractor.setDataSource(fis.fd)
+                }
+                opened = true
+            }
+            if (!opened) {
+                extractor.setDataSource(mp4File.absolutePath)
+            }
+
+            var videoTrackIdx = -1
+            var trackFormat: MediaFormat? = null
+            var mime = ""
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val m = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (m.startsWith("video/", ignoreCase = true)) {
+                    videoTrackIdx = i
+                    trackFormat = fmt
+                    mime = m
+                    break
+                }
+            }
+            if (videoTrackIdx < 0 || trackFormat == null) return 0
+
+            extractor.selectTrack(videoTrackIdx)
+            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                trackFormat.getLong(MediaFormat.KEY_DURATION).coerceIn(200_000L, maxDurationMs * 1000L)
+            } else {
+                maxDurationMs * 1000L
+            }
+            val rotation = if (trackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                trackFormat.getInteger(MediaFormat.KEY_ROTATION)
+            } else {
+                readRotationFallback(mp4File)
+            }
+
+            val swName = if (preferSoftware) findSoftwareDecoderName(mime) else null
+            if (preferSoftware && swName == null) return 0
+            codec = if (swName != null) {
+                MediaCodec.createByCodecName(swName)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
+
+            val configured = runCatching {
+                trackFormat.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                )
+                codec!!.configure(trackFormat, null, null, 0)
+                true
+            }.getOrDefault(false)
+            if (!configured) {
+                codec.reset()
+                val retryFormat = extractor.getTrackFormat(videoTrackIdx)
+                codec.configure(retryFormat, null, null, 0)
+            }
+            codec.start()
+
+            val stepMs = (1000L / fps.coerceIn(4, 20)).coerceAtLeast(50L)
+            val stepUs = stepMs * 1000L
+            val maxPtsUs = maxDurationMs * 1000L
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            var outputFormat: MediaFormat = codec.outputFormat
+            var encoder: GifStreamEncoder? = null
+            var pixelBuffer: IntArray? = null
+            var targetW = 0
+            var targetH = 0
+
+            var inputDone = false
+            var outputDone = false
+            var writtenFrames = 0
+            var rawDecodedCount = 0
+            var consecutiveTryAgainAfterEos = 0
+            var nextSampleUs = 0L
+            var lastPtsUs = Long.MIN_VALUE
+            var constantPtsCount = 0
+
+            while (!outputDone && writtenFrames < maxFrames) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, 0, 0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                                extractor.advance()
+                            }
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        outputFormat = codec.outputFormat
+                    }
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) {
+                            consecutiveTryAgainAfterEos++
+                            if (consecutiveTryAgainAfterEos >= 60) {
+                                outputDone = true
+                            }
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        consecutiveTryAgainAfterEos = 0
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val hasFrame = bufferInfo.size > 0
+                        var image: Image? = null
+                        try {
+                            if (hasFrame) {
+                                val ptsUs = bufferInfo.presentationTimeUs
+                                if (ptsUs > maxPtsUs && writtenFrames > 0) {
+                                    outputDone = true
+                                } else {
+                                    rawDecodedCount++
+                                    if (ptsUs == lastPtsUs) {
+                                        constantPtsCount++
+                                    } else {
+                                        lastPtsUs = ptsUs
+                                    }
+                                    val brokenPts = constantPtsCount >= 3
+                                    val shouldTake = when {
+                                        writtenFrames == 0 -> true
+                                        brokenPts -> (rawDecodedCount % 2 == 1)
+                                        else -> ptsUs >= nextSampleUs
+                                    }
+                                    if (shouldTake) {
+                                        image = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
+                                        if (image != null && image.format == ImageFormat.YUV_420_888 && image.planes.size >= 3) {
+                                            val crop = image.cropRect
+                                            val cropLeft = crop.left.coerceAtLeast(0)
+                                            val cropTop = crop.top.coerceAtLeast(0)
+                                            val cropW = crop.width().takeIf { it > 0 } ?: image.width
+                                            val cropH = crop.height().takeIf { it > 0 } ?: image.height
+
+                                            if (encoder == null) {
+                                                val (tw, th) = computeEvenTargetSize(cropW, cropH, rotation, maxSidePx)
+                                                targetW = tw
+                                                targetH = th
+                                                pixelBuffer = IntArray(tw * th)
+                                                encoder = GifStreamEncoder(outputStream, tw, th, dither = dither)
+                                                encoder.writeHeader()
+                                            }
+                                            val p0 = image.planes[0]
+                                            val p1 = image.planes[1]
+                                            val p2 = image.planes[2]
+                                            YuvToArgbConverter.yuv420ByteBuffersToScaledArgb(
+                                                yBuffer = p0.buffer,
+                                                yOffset = 0,
+                                                yRowStride = p0.rowStride,
+                                                yPixelStride = p0.pixelStride,
+                                                uBuffer = p1.buffer,
+                                                uOffset = 0,
+                                                uRowStride = p1.rowStride,
+                                                uPixelStride = p1.pixelStride,
+                                                vBuffer = p2.buffer,
+                                                vOffset = 0,
+                                                vRowStride = p2.rowStride,
+                                                vPixelStride = p2.pixelStride,
+                                                cropLeft = cropLeft,
+                                                cropTop = cropTop,
+                                                cropWidth = cropW,
+                                                cropHeight = cropH,
+                                                rotationDegrees = rotation,
+                                                targetWidth = targetW,
+                                                targetHeight = targetH,
+                                                outPixels = pixelBuffer!!
+                                            )
+                                            encoder.addFrame(pixelBuffer, stepMs.toInt())
+                                            writtenFrames++
+                                            nextSampleUs = if (writtenFrames == 1) ptsUs + stepUs else nextSampleUs + stepUs
+                                            onProgress((ptsUs.toFloat() / durationUs.toFloat()).coerceIn(0f, 0.99f))
+                                        } else {
+                                            val outBuf = runCatching { codec.getOutputBuffer(outIdx) }.getOrNull()
+                                            if (outBuf != null) {
+                                                val rawW = if (outputFormat.containsKey(MediaFormat.KEY_WIDTH)) outputFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
+                                                val rawH = if (outputFormat.containsKey(MediaFormat.KEY_HEIGHT)) outputFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
+                                                val cropLeft = if (outputFormat.containsKey("crop-left")) outputFormat.getInteger("crop-left") else 0
+                                                val cropTop = if (outputFormat.containsKey("crop-top")) outputFormat.getInteger("crop-top") else 0
+                                                val cropRight = if (outputFormat.containsKey("crop-right")) outputFormat.getInteger("crop-right") else rawW - 1
+                                                val cropBottom = if (outputFormat.containsKey("crop-bottom")) outputFormat.getInteger("crop-bottom") else rawH - 1
+                                                val cropW = (cropRight - cropLeft + 1).takeIf { it > 0 } ?: rawW
+                                                val cropH = (cropBottom - cropTop + 1).takeIf { it > 0 } ?: rawH
+                                                if (cropW > 0 && cropH > 0) {
+                                                    if (encoder == null) {
+                                                        val (tw, th) = computeEvenTargetSize(cropW, cropH, rotation, maxSidePx)
+                                                        targetW = tw
+                                                        targetH = th
+                                                        pixelBuffer = IntArray(tw * th)
+                                                        encoder = GifStreamEncoder(outputStream, tw, th, dither = dither)
+                                                        encoder.writeHeader()
+                                                    }
+                                                    val stride = if (outputFormat.containsKey(MediaFormat.KEY_STRIDE)) outputFormat.getInteger(MediaFormat.KEY_STRIDE) else rawW
+                                                    val sliceH = if (outputFormat.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) outputFormat.getInteger(MediaFormat.KEY_SLICE_HEIGHT) else rawH
+                                                    val colorFmt = if (outputFormat.containsKey(MediaFormat.KEY_COLOR_FORMAT)) outputFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT) else 21
+                                                    YuvToArgbConverter.nv12OrI420BufferToScaledArgb(
+                                                        buffer = outBuf,
+                                                        baseOffset = bufferInfo.offset,
+                                                        colorFormat = colorFmt,
+                                                        stride = stride,
+                                                        sliceHeight = sliceH,
+                                                        cropLeft = cropLeft,
+                                                        cropTop = cropTop,
+                                                        cropWidth = cropW,
+                                                        cropHeight = cropH,
+                                                        rotationDegrees = rotation,
+                                                        targetWidth = targetW,
+                                                        targetHeight = targetH,
+                                                        outPixels = pixelBuffer!!
+                                                    )
+                                                    encoder.addFrame(pixelBuffer, stepMs.toInt())
+                                                    writtenFrames++
+                                                    nextSampleUs = if (writtenFrames == 1) ptsUs + stepUs else nextSampleUs + stepUs
+                                                    onProgress((ptsUs.toFloat() / durationUs.toFloat()).coerceIn(0f, 0.99f))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            runCatching { image?.close() }
+                            runCatching { codec.releaseOutputBuffer(outIdx, false) }
+                        }
+                        if (isEos) outputDone = true
+                    }
+                }
+            }
+
+            if (writtenFrames > 0) {
+                encoder?.finish()
+                onProgress(1f)
+            }
+            return writtenFrames
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun readRotationFallback(mp4File: File): Int {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            FileInputStream(mp4File).use { fis -> retriever.setDataSource(fis.fd) }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun decodeWithMetadataRetriever(
+        mp4File: File,
+        outputStream: OutputStream,
+        maxSidePx: Int,
+        fps: Int,
+        maxDurationMs: Long,
+        maxFrames: Int,
+        dither: Boolean,
+        onProgress: (Float) -> Unit
+    ): Int {
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(mp4File.absolutePath)
+            var opened = false
+            runCatching {
+                FileInputStream(mp4File).use { fis ->
+                    retriever.setDataSource(fis.fd)
+                }
+                opened = true
+            }
+            if (!opened) {
+                retriever.setDataSource(mp4File.absolutePath)
+            }
+
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull()
                 ?.coerceIn(200L, maxDurationMs)
@@ -611,20 +1257,13 @@ object VideoToGifConverter {
                 ?.toIntOrNull() ?: 480
             val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                 ?.toIntOrNull() ?: 480
-            val (origW, origH) = if (rotation == 90 || rotation == 270) rawH to rawW else rawW to rawH
-
-            val scale = if (maxOf(origW, origH) > maxSidePx) {
-                maxSidePx.toFloat() / maxOf(origW, origH).toFloat()
-            } else 1f
-            val targetW = ((origW * scale).toInt() and 1.inv()).coerceAtLeast(16)
-            val targetH = ((origH * scale).toInt() and 1.inv()).coerceAtLeast(16)
+            val (targetW, targetH) = computeEvenTargetSize(rawW, rawH, rotation, maxSidePx)
 
             val stepMs = (1000L / fps.coerceIn(4, 20)).coerceAtLeast(50L)
             val maxSeekUs = (durationMs - 15L).coerceAtLeast(0L) * 1000L
             val totalFrames = ((durationMs / stepMs).toInt() + 1).coerceIn(1, maxFrames)
 
-            val encoder = GifStreamEncoder(outputStream, targetW, targetH, dither = dither)
-            encoder.writeHeader()
+            var encoder: GifStreamEncoder? = null
             val pixelBuffer = IntArray(targetW * targetH)
             var writtenFrames = 0
 
@@ -634,6 +1273,10 @@ object VideoToGifConverter {
                 if (raw != null) {
                     val readable = toReadableArgbBitmap(raw, targetW, targetH)
                     try {
+                        if (encoder == null) {
+                            encoder = GifStreamEncoder(outputStream, targetW, targetH, dither = dither)
+                            encoder.writeHeader()
+                        }
                         readable.getPixels(pixelBuffer, 0, targetW, 0, 0, targetW, targetH)
                         encoder.addFrame(pixelBuffer, stepMs.toInt())
                         writtenFrames++
@@ -656,6 +1299,10 @@ object VideoToGifConverter {
                         if (raw != null) {
                             val readable = toReadableArgbBitmap(raw, targetW, targetH)
                             try {
+                                if (encoder == null) {
+                                    encoder = GifStreamEncoder(outputStream, targetW, targetH, dither = dither)
+                                    encoder.writeHeader()
+                                }
                                 readable.getPixels(pixelBuffer, 0, targetW, 0, 0, targetW, targetH)
                                 encoder.addFrame(pixelBuffer, idxDelayMs)
                                 writtenFrames++
@@ -668,14 +1315,23 @@ object VideoToGifConverter {
                 }
             }
 
-            if (writtenFrames == 0) {
-                throw IllegalStateException("无法从视频中提取有效帧以生成 GIF")
+            if (writtenFrames > 0) {
+                encoder?.finish()
+                onProgress(1f)
             }
-            encoder.finish()
-            onProgress(1f)
+            return writtenFrames
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private fun fileHeadHex(file: File): String {
+        return runCatching {
+            val head = ByteArray(12)
+            val read = FileInputStream(file).use { it.read(head) }
+            if (read <= 0) return "empty"
+            head.take(read).joinToString("") { "%02X".format(it) }
+        }.getOrDefault("err")
     }
 
     private fun decodeFrame(
@@ -697,8 +1353,14 @@ object VideoToGifConverter {
         runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
         }.getOrNull()?.let { return it }
-        return runCatching {
+        runCatching {
             retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }.getOrNull()?.let { return it }
+        runCatching {
+            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
+        }.getOrNull()?.let { return it }
+        return runCatching {
+            retriever.getFrameAtTime()
         }.getOrNull()
     }
 

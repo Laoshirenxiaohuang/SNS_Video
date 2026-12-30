@@ -5,6 +5,7 @@ import com.snsvideo.app.media.GifFrame
 import com.snsvideo.app.media.GifStreamEncoder
 import com.snsvideo.app.media.MotionPhotoMuxer
 import com.snsvideo.app.media.VideoToGifConverter
+import com.snsvideo.app.media.YuvToArgbConverter
 import com.snsvideo.app.model.AssetKind
 import com.snsvideo.app.model.MediaType
 import com.snsvideo.app.model.ParsedMedia
@@ -624,5 +625,175 @@ class MotionPhotoAndGifTest {
             ),
             assets.map { it.thumbnailUrl }
         )
+    }
+
+    @Test
+    fun yuvToArgbConverterHandlesRotationsAndEncodesToValidGif() {
+        // 4x4 synthetic YUV420 quadrants: TL=Red, TR=Green, BL=Blue, BR=White
+        val w = 4
+        val h = 4
+        // BT.601 limited range approximate Y/U/V values
+        val yRed = 81; val uRed = 90; val vRed = 240
+        val yGrn = 145; val uGrn = 54; val vGrn = 34
+        val yBlu = 41; val uBlu = 240; val vBlu = 110
+        val yWht = 235; val uWht = 128; val vWht = 128
+
+        val yPlane = ByteArray(w * h)
+        val uPlane = ByteArray((w / 2) * (h / 2))
+        val vPlane = ByteArray((w / 2) * (h / 2))
+        for (py in 0 until h) {
+            for (px in 0 until w) {
+                val yy = when {
+                    px < 2 && py < 2 -> yRed
+                    px >= 2 && py < 2 -> yGrn
+                    px < 2 && py >= 2 -> yBlu
+                    else -> yWht
+                }
+                yPlane[py * w + px] = yy.toByte()
+            }
+        }
+        uPlane[0] = uRed.toByte(); vPlane[0] = vRed.toByte()
+        uPlane[1] = uGrn.toByte(); vPlane[1] = vGrn.toByte()
+        uPlane[2] = uBlu.toByte(); vPlane[2] = vBlu.toByte()
+        uPlane[3] = uWht.toByte(); vPlane[3] = vWht.toByte()
+
+        fun isRed(c: Int) = ((c ushr 16) and 0xFF) > 180 && ((c ushr 8) and 0xFF) < 60 && (c and 0xFF) < 60
+        fun isGreen(c: Int) = ((c ushr 16) and 0xFF) < 60 && ((c ushr 8) and 0xFF) > 180 && (c and 0xFF) < 60
+        fun isBlue(c: Int) = ((c ushr 16) and 0xFF) < 60 && ((c ushr 8) and 0xFF) < 60 && (c and 0xFF) > 180
+        fun isWhite(c: Int) = ((c ushr 16) and 0xFF) > 220 && ((c ushr 8) and 0xFF) > 220 && (c and 0xFF) > 220
+
+        val out0 = IntArray(w * h)
+        YuvToArgbConverter.yuv420PlanesToScaledArgb(
+            yPlane, w, 1, uPlane, 2, 1, vPlane, 2, 1,
+            0, 0, w, h, 0, w, h, out0
+        )
+        assertTrue("rot0 TL red", isRed(out0[0]))
+        assertTrue("rot0 TR green", isGreen(out0[3]))
+        assertTrue("rot0 BL blue", isBlue(out0[12]))
+        assertTrue("rot0 BR white", isWhite(out0[15]))
+
+        val out90 = IntArray(w * h)
+        YuvToArgbConverter.yuv420PlanesToScaledArgb(
+            yPlane, w, 1, uPlane, 2, 1, vPlane, 2, 1,
+            0, 0, w, h, 90, w, h, out90
+        )
+        assertTrue("rot90 TL blue", isBlue(out90[0]))
+        assertTrue("rot90 TR red", isRed(out90[3]))
+        assertTrue("rot90 TR? no BR green", isGreen(out90[15]))
+        assertTrue("rot90 BL white", isWhite(out90[12]))
+
+        val out180 = IntArray(w * h)
+        YuvToArgbConverter.yuv420PlanesToScaledArgb(
+            yPlane, w, 1, uPlane, 2, 1, vPlane, 2, 1,
+            0, 0, w, h, 180, w, h, out180
+        )
+        assertTrue("rot180 TL white", isWhite(out180[0]))
+        assertTrue("rot180 BR red", isRed(out180[15]))
+
+        val out270 = IntArray(w * h)
+        YuvToArgbConverter.yuv420PlanesToScaledArgb(
+            yPlane, w, 1, uPlane, 2, 1, vPlane, 2, 1,
+            0, 0, w, h, 270, w, h, out270
+        )
+        assertTrue("rot270 TL green", isGreen(out270[0]))
+        assertTrue("rot270 TR white", isWhite(out270[3]))
+        assertTrue("rot270 BL red", isRed(out270[12]))
+
+        // Verify scaled 164x206 frame encodes into a valid GIF readable by ImageIO
+        val tw = 164
+        val th = 206
+        val scaled = IntArray(tw * th)
+        YuvToArgbConverter.yuv420PlanesToScaledArgb(
+            yPlane, w, 1, uPlane, 2, 1, vPlane, 2, 1,
+            0, 0, w, h, 0, tw, th, scaled
+        )
+        val gifOut = ByteArrayOutputStream()
+        val enc = GifStreamEncoder(gifOut, tw, th, dither = true)
+        enc.writeHeader()
+        enc.addFrame(scaled, 80)
+        enc.finish()
+        val imageIoClass = Class.forName("javax.imageio.ImageIO")
+        val readMethod = imageIoClass.getMethod("read", InputStream::class.java)
+        val decoded = readMethod.invoke(null, ByteArrayInputStream(gifOut.toByteArray()))
+        assertNotNull(decoded)
+    }
+
+    @Test
+    fun yuvToArgbConverterHandlesSemiPlanarNv12AndPlanarI420WithCropAndPadding() {
+        val rawW = 8
+        val rawH = 6
+        val stride = 12 // padded rowStride > width
+        val sliceHeight = 8
+        val ySize = stride * sliceHeight
+        // Fill crop region [2..5] x [2..5] with solid blue
+        val yBlue = 41; val uBlue = 240; val vBlue = 110
+        val nv12 = ByteArray(ySize + stride * (sliceHeight / 2))
+        for (py in 2 until 6) {
+            for (px in 2 until 6) {
+                nv12[py * stride + px] = yBlue.toByte()
+            }
+        }
+        for (uvY in 1 until 3) {
+            for (uvX in 1 until 3) {
+                val off = ySize + uvY * stride + uvX * 2
+                nv12[off] = uBlue.toByte()
+                nv12[off + 1] = vBlue.toByte()
+            }
+        }
+        val outNv12 = IntArray(4 * 4)
+        val nv12Buf = java.nio.ByteBuffer.wrap(nv12)
+        YuvToArgbConverter.nv12OrI420BufferToScaledArgb(
+            buffer = nv12Buf,
+            baseOffset = 0,
+            colorFormat = 21,
+            stride = stride,
+            sliceHeight = sliceHeight,
+            cropLeft = 2,
+            cropTop = 2,
+            cropWidth = 4,
+            cropHeight = 4,
+            rotationDegrees = 0,
+            targetWidth = 4,
+            targetHeight = 4,
+            outPixels = outNv12
+        )
+        assertTrue(outNv12.all { (it and 0xFF) > 180 && ((it ushr 16) and 0xFF) < 60 })
+
+        // Planar I420 with padded stride
+        val uvRowStride = stride / 2
+        val uvSliceHeight = sliceHeight / 2
+        val i420 = ByteArray(ySize + uvRowStride * uvSliceHeight * 2)
+        for (py in 2 until 6) {
+            for (px in 2 until 6) {
+                i420[py * stride + px] = yBlue.toByte()
+            }
+        }
+        val uBase = ySize
+        val vBase = uBase + uvRowStride * uvSliceHeight
+        for (uvY in 1 until 3) {
+            for (uvX in 1 until 3) {
+                i420[uBase + uvY * uvRowStride + uvX] = uBlue.toByte()
+                i420[vBase + uvY * uvRowStride + uvX] = vBlue.toByte()
+            }
+        }
+        val outI420 = IntArray(4 * 4)
+        YuvToArgbConverter.nv12OrI420BufferToScaledArgb(
+            buffer = java.nio.ByteBuffer.wrap(i420),
+            baseOffset = 0,
+            colorFormat = 19,
+            stride = stride,
+            sliceHeight = sliceHeight,
+            cropLeft = 2,
+            cropTop = 2,
+            cropWidth = 4,
+            cropHeight = 4,
+            rotationDegrees = 0,
+            targetWidth = 4,
+            targetHeight = 4,
+            outPixels = outI420
+        )
+        assertTrue(outI420.all { (it and 0xFF) > 180 && ((it ushr 16) and 0xFF) < 60 })
+        // Avoid unused warnings for rawW / rawH sanity assertion
+        assertTrue(stride > rawW && sliceHeight > rawH)
     }
 }
