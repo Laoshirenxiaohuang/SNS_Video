@@ -2,6 +2,7 @@ package com.snsvideo.app.media
 
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -9,12 +10,25 @@ import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.Matrix
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 
 data class GifFrame(
     val width: Int,
@@ -686,6 +700,28 @@ internal object YuvToArgbConverter {
         }
     }
 
+    fun rgbaBottomUpToArgbTopDown(
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        outPixels: IntArray
+    ) {
+        if (width <= 0 || height <= 0) return
+        val rowStride = width * 4
+        if (rgbaBytes.size < rowStride * height || outPixels.size < width * height) return
+        for (y in 0 until height) {
+            val srcRow = (height - 1 - y) * rowStride
+            val dstRow = y * width
+            for (x in 0 until width) {
+                val si = srcRow + x * 4
+                val r = rgbaBytes[si].toInt() and 0xFF
+                val g = rgbaBytes[si + 1].toInt() and 0xFF
+                val b = rgbaBytes[si + 2].toInt() and 0xFF
+                outPixels[dstRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+    }
+
     private fun yuvToArgb(y: Int, u: Int, v: Int): Int {
         val c = (y - 16).coerceAtLeast(0)
         val d = u - 128
@@ -694,6 +730,300 @@ internal object YuvToArgbConverter {
         val g = ((298 * c - 100 * d - 208 * e + 128) shr 8).coerceIn(0, 255)
         val b = ((298 * c + 516 * d + 128) shr 8).coerceIn(0, 255)
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+}
+
+/**
+ * Offscreen EGL14 pbuffer + GLES20 SurfaceTexture receiver for MediaCodec Surface decoding.
+ * Decodes every vendor H.264/HEVC/VP9 format (including tiny or B-frame iso5 MP4s) cleanly via GPU/GLES.
+ */
+private class OffscreenVideoSurface(
+    private val width: Int,
+    private val height: Int
+) : SurfaceTexture.OnFrameAvailableListener {
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var program = 0
+    private var textureId = 0
+    private var uMvpMatrixHandle = 0
+    private var uStMatrixHandle = 0
+    private var aPositionHandle = 0
+    private var aTextureHandle = 0
+
+    private var frameThread: HandlerThread? = null
+    private var surfaceTexture: SurfaceTexture? = null
+    var surface: Surface? = null
+        private set
+
+    private val frameSyncObj = Object()
+    @Volatile
+    private var frameAvailable = false
+
+    private val mvpMatrix = FloatArray(16)
+    private val stMatrix = FloatArray(16)
+    private val triangleVertices: FloatBuffer
+    private val rgbaBuffer: ByteBuffer
+    private val rgbaBytes: ByteArray
+
+    init {
+        val quad = floatArrayOf(
+            // X, Y, Z, U, V
+            -1.0f, -1.0f, 0f, 0f, 0f,
+            1.0f, -1.0f, 0f, 1f, 0f,
+            -1.0f, 1.0f, 0f, 0f, 1f,
+            1.0f, 1.0f, 0f, 1f, 1f
+        )
+        triangleVertices = ByteBuffer.allocateDirect(quad.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(quad)
+                position(0)
+            }
+        Matrix.setIdentityM(mvpMatrix, 0)
+        Matrix.setIdentityM(stMatrix, 0)
+
+        val byteCount = width * height * 4
+        rgbaBuffer = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
+        rgbaBytes = ByteArray(byteCount)
+
+        try {
+            setupEgl()
+            setupGl()
+            val thread = HandlerThread("GifGlFrameThread").also { it.start() }
+            frameThread = thread
+            val st = SurfaceTexture(textureId).apply {
+                setDefaultBufferSize(width, height)
+                setOnFrameAvailableListener(this@OffscreenVideoSurface, Handler(thread.looper))
+            }
+            surfaceTexture = st
+            surface = Surface(st)
+        } catch (t: Throwable) {
+            release()
+            throw t
+        }
+    }
+
+    private fun setupEgl() {
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+            throw IllegalStateException("eglGetDisplay failed")
+        }
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            throw IllegalStateException("eglInitialize failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+        }
+        val attribList = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        if (!EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, configs.size, numConfigs, 0) ||
+            numConfigs[0] <= 0 || configs[0] == null
+        ) {
+            throw IllegalStateException("eglChooseConfig failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+        }
+        val ctxAttribs = intArrayOf(
+            EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
+            EGL14.EGL_NONE
+        )
+        eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+        if (eglContext == EGL14.EGL_NO_CONTEXT) {
+            throw IllegalStateException("eglCreateContext failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+        }
+        val surfaceAttribs = intArrayOf(
+            EGL14.EGL_WIDTH, width,
+            EGL14.EGL_HEIGHT, height,
+            EGL14.EGL_NONE
+        )
+        eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, configs[0], surfaceAttribs, 0)
+        if (eglSurface == EGL14.EGL_NO_SURFACE) {
+            throw IllegalStateException("eglCreatePbufferSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+        }
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+            throw IllegalStateException("eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+        }
+    }
+
+    private fun setupGl() {
+        val vertexShader = """
+            uniform mat4 uMVPMatrix;
+            uniform mat4 uSTMatrix;
+            attribute vec4 aPosition;
+            attribute vec4 aTextureCoord;
+            varying vec2 vTextureCoord;
+            void main() {
+                gl_Position = uMVPMatrix * aPosition;
+                vTextureCoord = (uSTMatrix * aTextureCoord).xy;
+            }
+        """.trimIndent()
+        val fragmentShader = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTextureCoord;
+            uniform samplerExternalOES sTexture;
+            void main() {
+                gl_FragColor = texture2D(sTexture, vTextureCoord);
+            }
+        """.trimIndent()
+
+        val vs = loadShader(GLES20.GL_VERTEX_SHADER, vertexShader)
+        val fs = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentShader)
+        val prog = GLES20.glCreateProgram()
+        if (prog == 0) {
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            throw IllegalStateException("glCreateProgram failed")
+        }
+        GLES20.glAttachShader(prog, vs)
+        GLES20.glAttachShader(prog, fs)
+        GLES20.glLinkProgram(prog)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+        if (linkStatus[0] != GLES20.GL_TRUE) {
+            val log = GLES20.glGetProgramInfoLog(prog)
+            GLES20.glDeleteProgram(prog)
+            throw IllegalStateException("glLinkProgram failed: $log")
+        }
+        program = prog
+        aPositionHandle = GLES20.glGetAttribLocation(program, "aPosition")
+        aTextureHandle = GLES20.glGetAttribLocation(program, "aTextureCoord")
+        uMvpMatrixHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
+        uStMatrixHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
+
+        val textures = IntArray(1)
+        GLES20.glGenTextures(1, textures, 0)
+        textureId = textures[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+        GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR.toFloat())
+        GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR.toFloat())
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    }
+
+    private fun loadShader(shaderType: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(shaderType)
+        if (shader == 0) throw IllegalStateException("glCreateShader($shaderType) failed")
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(shader)
+            GLES20.glDeleteShader(shader)
+            throw IllegalStateException("glCompileShader failed: $log")
+        }
+        return shader
+    }
+
+    override fun onFrameAvailable(st: SurfaceTexture?) {
+        synchronized(frameSyncObj) {
+            frameAvailable = true
+            frameSyncObj.notifyAll()
+        }
+    }
+
+    fun resetFrameFlag() {
+        synchronized(frameSyncObj) {
+            frameAvailable = false
+        }
+    }
+
+    fun awaitNewImage(timeoutMs: Long = 2500L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        synchronized(frameSyncObj) {
+            while (!frameAvailable) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) return false
+                try {
+                    frameSyncObj.wait(remaining)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+            frameAvailable = false
+        }
+        val st = surfaceTexture ?: return false
+        st.updateTexImage()
+        return true
+    }
+
+    fun drawAndReadArgb(outPixels: IntArray) {
+        val st = surfaceTexture ?: return
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+            throw IllegalStateException("eglMakeCurrent lost")
+        }
+        st.getTransformMatrix(stMatrix)
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        GLES20.glUseProgram(program)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+
+        triangleVertices.position(0)
+        GLES20.glVertexAttribPointer(aPositionHandle, 3, GLES20.GL_FLOAT, false, 20, triangleVertices)
+        GLES20.glEnableVertexAttribArray(aPositionHandle)
+
+        triangleVertices.position(3)
+        GLES20.glVertexAttribPointer(aTextureHandle, 2, GLES20.GL_FLOAT, false, 20, triangleVertices)
+        GLES20.glEnableVertexAttribArray(aTextureHandle)
+
+        GLES20.glUniformMatrix4fv(uMvpMatrixHandle, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(uStMatrixHandle, 1, false, stMatrix, 0)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        rgbaBuffer.clear()
+        GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rgbaBuffer)
+        rgbaBuffer.rewind()
+        rgbaBuffer.get(rgbaBytes)
+        YuvToArgbConverter.rgbaBottomUpToArgbTopDown(rgbaBytes, width, height, outPixels)
+    }
+
+    fun release() {
+        runCatching { surface?.release() }
+        surface = null
+        runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
+        runCatching { surfaceTexture?.release() }
+        surfaceTexture = null
+        runCatching { frameThread?.quitSafely() }
+        frameThread = null
+
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            runCatching {
+                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                if (program != 0) GLES20.glDeleteProgram(program)
+                if (textureId != 0) GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
+            }
+            program = 0
+            textureId = 0
+            runCatching {
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            }
+            if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
+                eglSurface = EGL14.EGL_NO_SURFACE
+            }
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
+                eglContext = EGL14.EGL_NO_CONTEXT
+            }
+            runCatching { EGL14.eglReleaseThread() }
+            runCatching { EGL14.eglTerminate(eglDisplay) }
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+        }
     }
 }
 
@@ -836,73 +1166,48 @@ object VideoToGifConverter {
         dither: Boolean,
         onProgress: (Float) -> Unit
     ) {
-        var lastError: Throwable? = null
+        val traces = mutableListOf<String>()
 
-        // Engine 1: Linear MediaExtractor + Software MediaCodec (CDD-guaranteed across Android vendors)
-        val swFrames = try {
-            decodeWithMediaCodec(
-                mp4File = mp4File,
-                outputStream = outputStream,
-                maxSidePx = maxSidePx,
-                fps = fps,
-                maxDurationMs = maxDurationMs,
-                maxFrames = maxFrames,
-                dither = dither,
-                preferSoftware = true,
-                onProgress = onProgress
-            )
-        } catch (e: SizeLimitExceededException) {
-            throw e
-        } catch (t: Throwable) {
-            lastError = t
-            0
+        fun runEngine(name: String, block: () -> Int): Boolean {
+            return try {
+                val count = block()
+                traces.add("$name=$count")
+                count > 0
+            } catch (e: SizeLimitExceededException) {
+                throw e
+            } catch (t: Throwable) {
+                val msg = t.message?.take(60).orEmpty()
+                traces.add("$name=err(${t.javaClass.simpleName}:$msg)")
+                false
+            }
         }
-        if (swFrames > 0) return
 
-        // Engine 2: Linear MediaExtractor + System Default (HW/SW) MediaCodec
-        val hwFrames = try {
-            decodeWithMediaCodec(
-                mp4File = mp4File,
-                outputStream = outputStream,
-                maxSidePx = maxSidePx,
-                fps = fps,
-                maxDurationMs = maxDurationMs,
-                maxFrames = maxFrames,
-                dither = dither,
-                preferSoftware = false,
-                onProgress = onProgress
-            )
-        } catch (e: SizeLimitExceededException) {
-            throw e
-        } catch (t: Throwable) {
-            lastError = t
-            0
-        }
-        if (hwFrames > 0) return
+        // Engine 1: CTS-standard MediaExtractor + Default (HW/SW) MediaCodec -> EGL14/GLES20 SurfaceTexture
+        if (runEngine("hwgl") {
+                decodeWithMediaCodecSurface(mp4File, outputStream, maxSidePx, fps, maxDurationMs, maxFrames, dither, false, onProgress)
+            }
+        ) return
 
-        // Engine 3: MediaMetadataRetriever fallback (FD-first + multi-option seek + frame index)
-        val mmrFrames = try {
-            decodeWithMetadataRetriever(
-                mp4File = mp4File,
-                outputStream = outputStream,
-                maxSidePx = maxSidePx,
-                fps = fps,
-                maxDurationMs = maxDurationMs,
-                maxFrames = maxFrames,
-                dither = dither,
-                onProgress = onProgress
-            )
-        } catch (e: SizeLimitExceededException) {
-            throw e
-        } catch (t: Throwable) {
-            lastError = t
-            0
-        }
-        if (mmrFrames > 0) return
+        // Engine 2: MediaExtractor + Software MediaCodec -> EGL14/GLES20 SurfaceTexture
+        if (runEngine("swgl") {
+                decodeWithMediaCodecSurface(mp4File, outputStream, maxSidePx, fps, maxDurationMs, maxFrames, dither, true, onProgress)
+            }
+        ) return
 
-        val errSuffix = lastError?.let { ", cause=${it.javaClass.simpleName}: ${it.message}" }.orEmpty()
+        // Engine 3: MediaExtractor + Software MediaCodec ByteBuffer/Image mode
+        if (runEngine("swbuf") {
+                decodeWithMediaCodecBuffer(mp4File, outputStream, maxSidePx, fps, maxDurationMs, maxFrames, dither, true, onProgress)
+            }
+        ) return
+
+        // Engine 4: MediaMetadataRetriever fallback (FD kept open + multi-option seek + frame index)
+        if (runEngine("mmr") {
+                decodeWithMetadataRetriever(mp4File, outputStream, maxSidePx, fps, maxDurationMs, maxFrames, dither, onProgress)
+            }
+        ) return
+
         throw IllegalStateException(
-            "无法从视频中提取有效帧以生成 GIF (size=${mp4File.length()}B, head=${fileHeadHex(mp4File)}$errSuffix)"
+            "无法从视频中提取有效帧以生成 GIF (size=${mp4File.length()}B, head=${fileHeadHex(mp4File)}, ${traces.joinToString("; ")})"
         )
     }
 
@@ -940,7 +1245,19 @@ object VideoToGifConverter {
         }.getOrNull()
     }
 
-    private fun decodeWithMediaCodec(
+    private fun readDisplaySizeFromFormat(format: MediaFormat): Pair<Int, Int> {
+        val rawW = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
+        val rawH = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
+        val cropLeft = if (format.containsKey("crop-left")) format.getInteger("crop-left") else 0
+        val cropTop = if (format.containsKey("crop-top")) format.getInteger("crop-top") else 0
+        val cropRight = if (format.containsKey("crop-right")) format.getInteger("crop-right") else rawW - 1
+        val cropBottom = if (format.containsKey("crop-bottom")) format.getInteger("crop-bottom") else rawH - 1
+        val w = (cropRight - cropLeft + 1).takeIf { it > 0 } ?: rawW
+        val h = (cropBottom - cropTop + 1).takeIf { it > 0 } ?: rawH
+        return w to h
+    }
+
+    private fun decodeWithMediaCodecSurface(
         mp4File: File,
         outputStream: OutputStream,
         maxSidePx: Int,
@@ -952,16 +1269,198 @@ object VideoToGifConverter {
         onProgress: (Float) -> Unit
     ): Int {
         val extractor = MediaExtractor()
+        var fis: FileInputStream? = null
+        var codec: MediaCodec? = null
+        var glSurface: OffscreenVideoSurface? = null
+        try {
+            val stream = runCatching { FileInputStream(mp4File) }.getOrNull()
+            if (stream != null) {
+                fis = stream
+                extractor.setDataSource(stream.fd)
+            } else {
+                extractor.setDataSource(mp4File.absolutePath)
+            }
+
+            var videoTrackIdx = -1
+            var trackFormat: MediaFormat? = null
+            var mime = ""
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val m = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (m.startsWith("video/", ignoreCase = true)) {
+                    videoTrackIdx = i
+                    trackFormat = fmt
+                    mime = m
+                    break
+                }
+            }
+            if (videoTrackIdx < 0 || trackFormat == null) return 0
+
+            extractor.selectTrack(videoTrackIdx)
+            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                trackFormat.getLong(MediaFormat.KEY_DURATION).coerceIn(200_000L, maxDurationMs * 1000L)
+            } else {
+                maxDurationMs * 1000L
+            }
+            val rotation = if (trackFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                trackFormat.getInteger(MediaFormat.KEY_ROTATION)
+            } else {
+                readRotationFallback(mp4File)
+            }
+            val (fmtW, fmtH) = readDisplaySizeFromFormat(trackFormat)
+            val (origW, origH) = if (fmtW > 0 && fmtH > 0) fmtW to fmtH else readSizeFallback(mp4File)
+            val (targetW, targetH) = computeEvenTargetSize(origW, origH, rotation, maxSidePx)
+
+            val swName = if (preferSoftware) findSoftwareDecoderName(mime) else null
+            if (preferSoftware && swName == null) return 0
+            codec = if (swName != null) {
+                MediaCodec.createByCodecName(swName)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
+
+            val surfaceHolder = OffscreenVideoSurface(targetW, targetH)
+            glSurface = surfaceHolder
+            codec.configure(trackFormat, surfaceHolder.surface, null, 0)
+            codec.start()
+
+            val stepMs = (1000L / fps.coerceIn(4, 20)).coerceAtLeast(50L)
+            val stepUs = stepMs * 1000L
+            val maxPtsUs = maxDurationMs * 1000L
+            val bufferInfo = MediaCodec.BufferInfo()
+            val pixelBuffer = IntArray(targetW * targetH)
+            var encoder: GifStreamEncoder? = null
+
+            var inputDone = false
+            var outputDone = false
+            var writtenFrames = 0
+            var rawDecodedCount = 0
+            var consecutiveTryAgainAfterEos = 0
+            var nextSampleUs = 0L
+            var lastPtsUs = Long.MIN_VALUE
+            var constantPtsCount = 0
+
+            while (!outputDone && writtenFrames < maxFrames) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, 0, 0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                                val flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                } else 0
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, flags)
+                                extractor.advance()
+                            }
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) {
+                            consecutiveTryAgainAfterEos++
+                            if (consecutiveTryAgainAfterEos >= 80) {
+                                outputDone = true
+                            }
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        consecutiveTryAgainAfterEos = 0
+                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val hasFrame = bufferInfo.size > 0
+                        if (!hasFrame) {
+                            codec.releaseOutputBuffer(outIdx, false)
+                        } else {
+                            val ptsUs = bufferInfo.presentationTimeUs
+                            if (ptsUs > maxPtsUs && writtenFrames > 0) {
+                                codec.releaseOutputBuffer(outIdx, false)
+                                outputDone = true
+                            } else {
+                                rawDecodedCount++
+                                if (ptsUs == lastPtsUs) {
+                                    constantPtsCount++
+                                } else {
+                                    lastPtsUs = ptsUs
+                                }
+                                val brokenPts = constantPtsCount >= 3
+                                val shouldTake = when {
+                                    writtenFrames == 0 -> true
+                                    brokenPts -> (rawDecodedCount % 2 == 1)
+                                    else -> ptsUs >= nextSampleUs
+                                }
+                                if (!shouldTake) {
+                                    codec.releaseOutputBuffer(outIdx, false)
+                                } else {
+                                    surfaceHolder.resetFrameFlag()
+                                    codec.releaseOutputBuffer(outIdx, true)
+                                    if (surfaceHolder.awaitNewImage(2500L)) {
+                                        surfaceHolder.drawAndReadArgb(pixelBuffer)
+                                        if (encoder == null) {
+                                            encoder = GifStreamEncoder(outputStream, targetW, targetH, dither = dither)
+                                            encoder.writeHeader()
+                                        }
+                                        encoder.addFrame(pixelBuffer, stepMs.toInt())
+                                        writtenFrames++
+                                        nextSampleUs = if (writtenFrames == 1) ptsUs + stepUs else nextSampleUs + stepUs
+                                        onProgress((ptsUs.toFloat() / durationUs.toFloat()).coerceIn(0f, 0.99f))
+                                    }
+                                }
+                            }
+                        }
+                        if (isEos) outputDone = true
+                    }
+                }
+            }
+
+            if (writtenFrames > 0) {
+                encoder?.finish()
+                onProgress(1f)
+            }
+            return writtenFrames
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { glSurface?.release() }
+            runCatching { extractor.release() }
+            runCatching { fis?.close() }
+        }
+    }
+
+    private fun decodeWithMediaCodecBuffer(
+        mp4File: File,
+        outputStream: OutputStream,
+        maxSidePx: Int,
+        fps: Int,
+        maxDurationMs: Long,
+        maxFrames: Int,
+        dither: Boolean,
+        preferSoftware: Boolean,
+        onProgress: (Float) -> Unit
+    ): Int {
+        val extractor = MediaExtractor()
+        var fis: FileInputStream? = null
         var codec: MediaCodec? = null
         try {
-            var opened = false
-            runCatching {
-                FileInputStream(mp4File).use { fis ->
-                    extractor.setDataSource(fis.fd)
-                }
-                opened = true
-            }
-            if (!opened) {
+            val stream = runCatching { FileInputStream(mp4File) }.getOrNull()
+            if (stream != null) {
+                fis = stream
+                extractor.setDataSource(stream.fd)
+            } else {
                 extractor.setDataSource(mp4File.absolutePath)
             }
 
@@ -1050,7 +1549,10 @@ object VideoToGifConverter {
                                 inputDone = true
                             } else {
                                 val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                                val flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                } else 0
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, flags)
                                 extractor.advance()
                             }
                         } else {
@@ -1068,7 +1570,7 @@ object VideoToGifConverter {
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                         if (inputDone) {
                             consecutiveTryAgainAfterEos++
-                            if (consecutiveTryAgainAfterEos >= 60) {
+                            if (consecutiveTryAgainAfterEos >= 80) {
                                 outputDone = true
                             }
                         }
@@ -1098,7 +1600,11 @@ object VideoToGifConverter {
                                     }
                                     if (shouldTake) {
                                         image = runCatching { codec.getOutputImage(outIdx) }.getOrNull()
-                                        if (image != null && image.format == ImageFormat.YUV_420_888 && image.planes.size >= 3) {
+                                        if (image != null && !(image.format == ImageFormat.YUV_420_888 && image.planes.size >= 3)) {
+                                            runCatching { image.close() }
+                                            image = null
+                                        }
+                                        if (image != null) {
                                             val crop = image.cropRect
                                             val cropLeft = crop.left.coerceAtLeast(0)
                                             val cropTop = crop.top.coerceAtLeast(0)
@@ -1145,8 +1651,16 @@ object VideoToGifConverter {
                                         } else {
                                             val outBuf = runCatching { codec.getOutputBuffer(outIdx) }.getOrNull()
                                             if (outBuf != null) {
-                                                val rawW = if (outputFormat.containsKey(MediaFormat.KEY_WIDTH)) outputFormat.getInteger(MediaFormat.KEY_WIDTH) else 0
-                                                val rawH = if (outputFormat.containsKey(MediaFormat.KEY_HEIGHT)) outputFormat.getInteger(MediaFormat.KEY_HEIGHT) else 0
+                                                val rawW = if (outputFormat.containsKey(MediaFormat.KEY_WIDTH)) {
+                                                    outputFormat.getInteger(MediaFormat.KEY_WIDTH)
+                                                } else if (trackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
+                                                    trackFormat.getInteger(MediaFormat.KEY_WIDTH)
+                                                } else 0
+                                                val rawH = if (outputFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
+                                                    outputFormat.getInteger(MediaFormat.KEY_HEIGHT)
+                                                } else if (trackFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
+                                                    trackFormat.getInteger(MediaFormat.KEY_HEIGHT)
+                                                } else 0
                                                 val cropLeft = if (outputFormat.containsKey("crop-left")) outputFormat.getInteger("crop-left") else 0
                                                 val cropTop = if (outputFormat.containsKey("crop-top")) outputFormat.getInteger("crop-top") else 0
                                                 val cropRight = if (outputFormat.containsKey("crop-right")) outputFormat.getInteger("crop-right") else rawW - 1
@@ -1208,19 +1722,42 @@ object VideoToGifConverter {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor.release() }
+            runCatching { fis?.close() }
+        }
+    }
+
+    private fun readSizeFallback(mp4File: File): Pair<Int, Int> {
+        val retriever = MediaMetadataRetriever()
+        var fis: FileInputStream? = null
+        return try {
+            val stream = FileInputStream(mp4File)
+            fis = stream
+            retriever.setDataSource(stream.fd)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 320
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 320
+            w to h
+        } catch (_: Throwable) {
+            320 to 320
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { fis?.close() }
         }
     }
 
     private fun readRotationFallback(mp4File: File): Int {
         val retriever = MediaMetadataRetriever()
+        var fis: FileInputStream? = null
         return try {
-            FileInputStream(mp4File).use { fis -> retriever.setDataSource(fis.fd) }
+            val stream = FileInputStream(mp4File)
+            fis = stream
+            retriever.setDataSource(stream.fd)
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
                 ?.toIntOrNull() ?: 0
         } catch (_: Throwable) {
             0
         } finally {
             runCatching { retriever.release() }
+            runCatching { fis?.close() }
         }
     }
 
@@ -1235,15 +1772,13 @@ object VideoToGifConverter {
         onProgress: (Float) -> Unit
     ): Int {
         val retriever = MediaMetadataRetriever()
+        var fis: FileInputStream? = null
         try {
-            var opened = false
-            runCatching {
-                FileInputStream(mp4File).use { fis ->
-                    retriever.setDataSource(fis.fd)
-                }
-                opened = true
-            }
-            if (!opened) {
+            val stream = runCatching { FileInputStream(mp4File) }.getOrNull()
+            if (stream != null) {
+                fis = stream
+                retriever.setDataSource(stream.fd)
+            } else {
                 retriever.setDataSource(mp4File.absolutePath)
             }
 
@@ -1322,6 +1857,7 @@ object VideoToGifConverter {
             return writtenFrames
         } finally {
             runCatching { retriever.release() }
+            runCatching { fis?.close() }
         }
     }
 

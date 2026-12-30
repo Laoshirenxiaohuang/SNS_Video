@@ -796,4 +796,33 @@ class MotionPhotoAndGifTest {
         // Avoid unused warnings for rawW / rawH sanity assertion
         assertTrue(stride > rawW && sliceHeight > rawH)
     }
+
+    @Test
+    fun rgbaBottomUpToArgbTopDownFlipsVerticallyAndEncodesToValidGif() {
+        val w = 2
+        val h = 2
+        // OpenGL bottom-up rows: row0(bottom)=[Blue, White], row1(top)=[Red, Green]
+        val rgba = byteArrayOf(
+            0, 0, 255.toByte(), 255.toByte(),
+            255.toByte(), 255.toByte(), 255.toByte(), 255.toByte(),
+            255.toByte(), 0, 0, 255.toByte(),
+            0, 255.toByte(), 0, 255.toByte()
+        )
+        val argb = IntArray(w * h)
+        YuvToArgbConverter.rgbaBottomUpToArgbTopDown(rgba, w, h, argb)
+        assertEquals(0xFFFF0000.toInt(), argb[0]) // TL = Red
+        assertEquals(0xFF00FF00.toInt(), argb[1]) // TR = Green
+        assertEquals(0xFF0000FF.toInt(), argb[2]) // BL = Blue
+        assertEquals(0xFFFFFFFF.toInt(), argb[3]) // BR = White
+
+        val out = ByteArrayOutputStream()
+        val enc = GifStreamEncoder(out, w, h, dither = false)
+        enc.writeHeader()
+        enc.addFrame(argb, 80)
+        enc.finish()
+        val imageIoClass = Class.forName("javax.imageio.ImageIO")
+        val readMethod = imageIoClass.getMethod("read", InputStream::class.java)
+        val decoded = readMethod.invoke(null, ByteArrayInputStream(out.toByteArray()))
+        assertNotNull(decoded)
+    }
 }
